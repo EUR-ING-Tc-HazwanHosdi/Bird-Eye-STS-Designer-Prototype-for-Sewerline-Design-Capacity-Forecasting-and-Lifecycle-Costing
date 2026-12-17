@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import base64
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import io
+import json
 import math
 from typing import Any
 
 import pandas as pd
 from PIL import Image
-import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 # ===========================================================================
 # 1. MSIG VOL. 1 & VOL. 3 HYDRAULIC & VALIDATION ENGINE (STANDALONE)
@@ -388,7 +390,7 @@ def compute_network_hydraulics(
 
 
 # ===========================================================================
-# 2. COSTING & BOQ ENGINE
+# 2. COSTING, BOQ & GEO-CONVERSION HELPERS
 # ===========================================================================
 
 PIPE_SUPPLY_RATE_PER_M: dict[tuple[str, int], float] = {
@@ -459,6 +461,15 @@ def latlon_to_xy(lat: float, lon: float, center_lat: float, center_lon: float) -
     return round(x_m, 1), round(y_m, 1)
 
 
+def sync_pipe_lengths_from_nodes(model: NetworkModel) -> None:
+    for p in model.pipes.values():
+        if p.from_node in model.nodes and p.to_node in model.nodes:
+            u, d = model.nodes[p.from_node], model.nodes[p.to_node]
+            dist = math.hypot(d.x_m - u.x_m, d.y_m - u.y_m)
+            if dist > 0.5:
+                p.length_m = round(dist, 1)
+
+
 def build_blank_model(center_lat: float = 5.2831, center_lon: float = 115.2308) -> NetworkModel:
     return NetworkModel(
         config=ProjectConfig(
@@ -475,10 +486,10 @@ def build_blank_model(center_lat: float = 5.2831, center_lon: float = 115.2308) 
 
 
 # ===========================================================================
-# 3. INTERACTIVE GOOGLE MAPS VIEW + SEWERAGE LAYOUT DRAWING OVERLAY
+# 3. INTERACTIVE DRAG-AND-DROP GOOGLE MAPS + DRAWING OVERLAY STUDIO
 # ===========================================================================
 
-def render_google_map_canvas(
+def render_interactive_drag_map(
     model: NetworkModel,
     pe_cum: dict[str, float],
     pipe_results: dict[str, dict[str, Any]],
@@ -486,7 +497,12 @@ def render_google_map_canvas(
     overlay_pil: Image.Image | None,
     overlay_bounds: tuple[float, float, float, float] | None,
     overlay_opacity: float,
-) -> None:
+    tool_mode: str,
+    draft_pipe_kind: str,
+    draft_material: str,
+    draft_dn: int,
+    draft_pe: float,
+) -> dict[str, Any] | None:
     c_lat = model.config.map_center_lat
     c_lon = model.config.map_center_lon
 
@@ -497,31 +513,27 @@ def render_google_map_canvas(
     else:
         tile_url = "https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}"
 
-    # Build JS payload for nodes & pipes
-    nodes_js = []
+    nodes_payload = []
     for nid, n in model.nodes.items():
         lat, lon = (n.lat, n.lon) if (n.lat is not None and n.lon is not None) else xy_to_latlon(n.x_m, n.y_m, c_lat, c_lon)
         st_n = issue_map.get(nid, "OK")
         color = "#a78bfa" if n.kind == "stp" else ("#38bdf8" if n.kind == "pump_station" else (
             "#f87171" if st_n == "ERROR" else ("#fbbf24" if st_n == "WARNING" else "#34d399")
         ))
-        depth = max(n.gl_m - n.il_out_m, 0.0)
-        nodes_js.append({
+        nodes_payload.append({
             "id": nid,
             "kind": n.kind,
             "lat": lat,
             "lon": lon,
-            "x_m": n.x_m,
-            "y_m": n.y_m,
             "gl": n.gl_m,
             "il": n.il_out_m,
-            "depth": round(depth, 2),
+            "depth": round(max(n.gl_m - n.il_out_m, 0.0), 2),
             "pe": pe_cum.get(nid, n.local_pe),
             "cost": round(compute_node_cost(n), 0),
             "color": color,
         })
 
-    pipes_js = []
+    pipes_payload = []
     for pid, p in model.pipes.items():
         if p.from_node not in model.nodes or p.to_node not in model.nodes:
             continue
@@ -535,11 +547,14 @@ def render_google_map_canvas(
             "#38bdf8" if p.mode == "force_main" else "#34d399"
         ))
         v_val = res.get("v_peak_m_s", res.get("v_cleansing_old_m_s", 0.0))
-        pipes_js.append({
+        pipes_payload.append({
             "id": pid,
             "from": p.from_node,
             "to": p.to_node,
-            "coords": [[ulat, ulon], [dlat, dlon]],
+            "ulat": ulat,
+            "ulon": ulon,
+            "dlat": dlat,
+            "dlon": dlon,
             "mode": p.mode,
             "desc": f"DN{p.dn_mm} {p.material}",
             "len": p.length_m,
@@ -552,13 +567,9 @@ def render_google_map_canvas(
     if overlay_pil is not None and overlay_bounds is not None:
         buf = io.BytesIO()
         overlay_pil.save(buf, format="PNG")
-        import base64
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         s_lat, w_lon, n_lat, e_lon = overlay_bounds
         overlay_js = f'{{url: "data:image/png;base64,{b64}", bounds: [[{s_lat}, {w_lon}], [{n_lat}, {e_lon}]], opacity: {overlay_opacity}}}'
-
-    nodes_json = pd.Series([nodes_js]).to_json(orient="records")[1:-1]
-    pipes_json = pd.Series([pipes_js]).to_json(orient="records")[1:-1]
 
     html = f"""
     <!DOCTYPE html>
@@ -568,24 +579,53 @@ def render_google_map_canvas(
       <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
       <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
       <style>
-        html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 520px; background: #0b1220; border-radius: 10px; }}
-        .coord-pill {{
+        html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 535px; background: #0b1220; border-radius: 10px; }}
+        .hud-top {{
+          position: absolute; top: 10px; right: 10px; z-index: 1000;
+          background: rgba(15, 23, 42, 0.90); color: #e2e8f0; border: 1px solid #38bdf8;
+          padding: 6px 11px; border-radius: 7px; font-size: 12px; max-width: 340px;
+        }}
+        .hud-bottom {{
           position: absolute; bottom: 10px; left: 10px; z-index: 1000;
-          background: rgba(15, 23, 42, 0.88); color: #e2e8f0; border: 1px solid #334155;
-          padding: 5px 10px; border-radius: 6px; font-family: monospace; font-size: 12px;
+          background: rgba(15, 23, 42, 0.90); color: #e2e8f0; border: 1px solid #334155;
+          padding: 6px 11px; border-radius: 7px; font-family: monospace; font-size: 12px;
+          display: flex; align-items: center; gap: 10px;
+        }}
+        .apply-btn {{
+          background: #10b981; color: #052e16; border: none; border-radius: 5px;
+          padding: 4px 10px; font-weight: 700; cursor: pointer; font-size: 12px;
+        }}
+        .apply-btn:hover {{ background: #34d399; }}
+        .node-pin {{
+          width: 16px; height: 16px; border-radius: 50%;
+          border: 2px solid #0f172a; box-shadow: 0 0 0 2px rgba(255,255,255,0.65);
+          cursor: grab;
         }}
         .node-lbl {{
-          background: rgba(15, 23, 42, 0.82); color: #f8fafc; border: 1px solid #475569;
+          background: rgba(15, 23, 42, 0.85); color: #f8fafc; border: 1px solid #475569;
           border-radius: 4px; padding: 1px 5px; font-size: 11px; font-weight: 600;
         }}
       </style>
     </head>
     <body>
       <div id="map"></div>
-      <div class="coord-pill" id="coordBox">Click map to read Lat/Lon (and local X,Y offsets)</div>
+      <div class="hud-top" id="modeHint">
+        <b>Tool:</b> {tool_mode}<br/>
+        <span id="hintSub">Drag any node marker directly to move it &amp; auto-update pipe length.</span>
+      </div>
+      <div class="hud-bottom">
+        <span id="statusText">Drag nodes or click map to place/connect</span>
+        <button class="apply-btn" id="saveBtn" onclick="pushChanges()">Save Map Edits</button>
+      </div>
       <script>
         const cLat = {c_lat};
         const cLon = {c_lon};
+        const toolMode = {json.dumps(tool_mode)};
+        const draftPipeKind = {json.dumps(draft_pipe_kind)};
+        const draftMat = {json.dumps(draft_material)};
+        const draftDn = {int(draft_dn)};
+        const draftPe = {float(draft_pe)};
+
         const map = L.map('map').setView([cLat, cLon], 17);
         L.tileLayer('{tile_url}', {{ maxZoom: 21, attribution: 'Google Maps' }}).addTo(map);
 
@@ -594,68 +634,199 @@ def render_google_map_canvas(
           L.imageOverlay(overlayCfg.url, overlayCfg.bounds, {{ opacity: overlayCfg.opacity, interactive: false }}).addTo(map);
         }}
 
-        const pipes = {pipes_json};
-        pipes.forEach(p => {{
-          const poly = L.polyline(p.coords, {{
+        let nodesData = {json.dumps(nodes_payload)};
+        let pipesData = {json.dumps(pipes_payload)};
+        let movedNodeCoords = {{}};
+        let addedNodes = [];
+        let addedPipes = [];
+        let pipeStartNode = null;
+        let markersById = {{}};
+        let polylinesById = {{}};
+
+        function haversineMeters(lat1, lon1, lat2, lon2) {{
+          const R = 6371000;
+          const p1 = lat1 * Math.PI / 180;
+          const p2 = lat2 * Math.PI / 180;
+          const dp = (lat2 - lat1) * Math.PI / 180;
+          const dl = (lon2 - lon1) * Math.PI / 180;
+          const a = Math.sin(dp/2)*Math.sin(dp/2) + Math.cos(p1)*Math.cos(p2)*Math.sin(dl/2)*Math.sin(dl/2);
+          return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 10) / 10;
+        }}
+
+        function getCurrentCoords(nid) {{
+          if (movedNodeCoords[nid]) return movedNodeCoords[nid];
+          const found = nodesData.find(x => x.id === nid);
+          if (found) return [found.lat, found.lon];
+          const added = addedNodes.find(x => x.id === nid);
+          if (added) return [added.lat, added.lon];
+          return null;
+        }}
+
+        function refreshPipesVisual() {{
+          pipesData.forEach(p => {{
+            const uPt = getCurrentCoords(p.from);
+            const dPt = getCurrentCoords(p.to);
+            if (uPt && dPt && polylinesById[p.id]) {{
+              polylinesById[p.id].setLatLngs([uPt, dPt]);
+              const newLen = haversineMeters(uPt[0], uPt[1], dPt[0], dPt[1]);
+              p.len = newLen;
+              polylinesById[p.id].setPopupContent(
+                `<b>${{p.id}}</b> (${{p.from}} → ${{p.to}})<br>${{p.desc}} | Len: <b>${{newLen}} m</b><br>Vel: ${{p.vel}} m/s | Cost: RM ${{p.cost.toLocaleString()}}`
+              );
+            }}
+          }});
+        }}
+
+        function handleNodeClickForPipe(nid) {{
+          if (toolMode !== 'Drag-Draw Pipe') return;
+          if (!pipeStartNode) {{
+            pipeStartNode = nid;
+            document.getElementById('hintSub').innerHTML = `From <b>${{nid}}</b> selected — click target node or empty map spot to drop end node.`;
+          }} else if (pipeStartNode !== nid) {{
+            const pid = `P-${{pipesData.length + addedPipes.length + 1}}`;
+            const uPt = getCurrentCoords(pipeStartNode);
+            const dPt = getCurrentCoords(nid);
+            const dist = (uPt && dPt) ? haversineMeters(uPt[0], uPt[1], dPt[0], dPt[1]) : 30.0;
+            addedPipes.push({{
+              id: pid, from: pipeStartNode, to: nid,
+              mode: draftPipeKind, material: draftMat, dn_mm: draftDn, length_m: Math.max(dist, 5.0)
+            }});
+            const poly = L.polyline([uPt, dPt], {{
+              color: draftPipeKind === 'force_main' ? '#38bdf8' : '#34d399',
+              weight: 4,
+              dashArray: draftPipeKind === 'force_main' ? '8, 6' : null
+            }}).addTo(map);
+            poly.bindPopup(`<b>${{pid}}</b> (${{pipeStartNode}} → ${{nid}}) | DN${{draftDn}} ${{draftMat}} | ${{dist}} m`);
+            document.getElementById('statusText').innerText = `Connected ${{pipeStartNode}} → ${{nid}} (${{pid}}). Click "Save Map Edits".`;
+            pipeStartNode = null;
+            document.getElementById('hintSub').innerHTML = `Click first node (or empty map spot) to start a pipe.`;
+          }}
+        }}
+
+        function addDraggableMarker(nObj, isNew) {{
+          const sizePx = nObj.kind === 'stp' ? 20 : (nObj.kind === 'pump_station' ? 17 : 15);
+          const icon = L.divIcon({{
+            className: '',
+            html: `<div class="node-pin" style="width:${{sizePx}}px;height:${{sizePx}}px;background:${{nObj.color || '#34d399'}};"></div>`,
+            iconSize: [sizePx, sizePx],
+            iconAnchor: [sizePx/2, sizePx/2]
+          }});
+          const m = L.marker([nObj.lat, nObj.lon], {{ icon: icon, draggable: true }}).addTo(map);
+          m.bindTooltip(nObj.id, {{ permanent: true, direction: 'top', className: 'node-lbl', offset: [0, -8] }});
+          m.bindPopup(
+            `<b>${{nObj.id}}</b> (${{nObj.kind}})<br>` +
+            `GL: +${{nObj.gl || 12}} m | IL: +${{nObj.il || 10.2}} m | Depth: ${{nObj.depth || 1.8}} m<br>` +
+            `Cum PE: ${{nObj.pe || 0}} | Drag pin to reposition`
+          );
+
+          m.on('dragend', function(ev) {{
+            const pt = ev.target.getLatLng();
+            movedNodeCoords[nObj.id] = [pt.lat, pt.lon];
+            if (isNew) {{
+              const item = addedNodes.find(x => x.id === nObj.id);
+              if (item) {{ item.lat = pt.lat; item.lon = pt.lon; }}
+            }}
+            refreshPipesVisual();
+            document.getElementById('statusText').innerText = `Moved ${{nObj.id}} → (${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}). Click "Save Map Edits".`;
+          }});
+
+          m.on('click', function() {{
+            handleNodeClickForPipe(nObj.id);
+          }});
+
+          markersById[nObj.id] = m;
+        }}
+
+        pipesData.forEach(p => {{
+          const poly = L.polyline([[p.ulat, p.ulon], [p.dlat, p.dlon]], {{
             color: p.color,
             weight: 4,
             dashArray: p.mode === 'force_main' ? '8, 6' : null
           }}).addTo(map);
           poly.bindPopup(
             `<b>${{p.id}}</b> (${{p.from}} → ${{p.to}})<br>` +
-            `${{p.desc}} | Len: ${{p.len}} m<br>` +
+            `${{p.desc}} | Len: <b>${{p.len}} m</b><br>` +
             `Vel: ${{p.vel}} m/s | Cost: RM ${{p.cost.toLocaleString()}}`
           );
+          polylinesById[p.id] = poly;
         }});
 
-        const nodes = {nodes_json};
-        const boundsPts = [];
-        nodes.forEach(n => {{
-          boundsPts.push([n.lat, n.lon]);
-          const marker = L.circleMarker([n.lat, n.lon], {{
-            radius: n.kind === 'stp' ? 10 : (n.kind === 'pump_station' ? 8 : 6),
-            fillColor: n.color,
-            color: '#0f172a',
-            weight: 2,
-            opacity: 1,
-            fillOpacity: 0.95
-          }}).addTo(map);
-          marker.bindTooltip(n.id, {{ permanent: true, direction: 'top', className: 'node-lbl', offset: [0, -6] }});
-          marker.bindPopup(
-            `<b>${{n.id}}</b> (${{n.kind}})<br>` +
-            `GL: +${{n.gl}} m | IL: +${{n.il}} m | Depth: ${{n.depth}} m<br>` +
-            `Cum PE: ${{n.pe}} | Cost: RM ${{n.cost.toLocaleString()}}`
-          );
+        const fitPts = [];
+        nodesData.forEach(n => {{
+          fitPts.push([n.lat, n.lon]);
+          addDraggableMarker(n, false);
         }});
 
-        if (boundsPts.length > 0) {{
-          const allPts = overlayCfg ? boundsPts.concat([overlayCfg.bounds[0], overlayCfg.bounds[1]]) : boundsPts;
+        if (fitPts.length > 0) {{
+          const allPts = overlayCfg ? fitPts.concat([overlayCfg.bounds[0], overlayCfg.bounds[1]]) : fitPts;
           map.fitBounds(allPts, {{ padding: [30, 30] }});
         }} else if (overlayCfg) {{
           map.fitBounds(overlayCfg.bounds, {{ padding: [25, 25] }});
         }}
 
         map.on('click', function(e) {{
-          const lat = e.latlng.lat.toFixed(6);
-          const lon = e.latlng.lng.toFixed(6);
-          const dx = ((e.latlng.lng - cLon) * 111320 * Math.cos(cLat * Math.PI / 180)).toFixed(1);
-          const dy = ((e.latlng.lat - cLat) * 111320).toFixed(1);
-          document.getElementById('coordBox').innerHTML =
-            `Lat: <b>${{lat}}</b>, Lon: <b>${{lon}}</b> | Local X: <b>${{dx}}m</b>, Y: <b>${{dy}}m</b>`;
+          const lat = e.latlng.lat;
+          const lon = e.latlng.lng;
+          if (toolMode === 'Drop Node on Click') {{
+            const nid = `MH-${{nodesData.length + addedNodes.length + 1}}`;
+            const kind = draftPipeKind === 'stp' ? 'stp' : (draftPipeKind === 'pump_station' ? 'pump_station' : 'manhole');
+            const color = kind === 'stp' ? '#a78bfa' : (kind === 'pump_station' ? '#38bdf8' : '#34d399');
+            const newNode = {{ id: nid, kind: kind, lat: lat, lon: lon, gl: 12.0, il: 10.2, depth: 1.8, pe: draftPe, color: color }};
+            addedNodes.push(newNode);
+            addDraggableMarker(newNode, true);
+            document.getElementById('statusText').innerText = `Dropped ${{nid}} at (${{lat.toFixed(6)}}, ${{lon.toFixed(6)}}). Drag pin or click "Save Map Edits".`;
+          }} else if (toolMode === 'Drag-Draw Pipe' && pipeStartNode) {{
+            const endNid = `MH-${{nodesData.length + addedNodes.length + 1}}`;
+            const newEnd = {{ id: endNid, kind: 'manhole', lat: lat, lon: lon, gl: 11.8, il: 9.9, depth: 1.9, pe: draftPe, color: '#34d399' }};
+            addedNodes.push(newEnd);
+            addDraggableMarker(newEnd, true);
+
+            const pid = `P-${{pipesData.length + addedPipes.length + 1}}`;
+            const uPt = getCurrentCoords(pipeStartNode);
+            const dist = uPt ? haversineMeters(uPt[0], uPt[1], lat, lon) : 35.0;
+            addedPipes.push({{
+              id: pid, from: pipeStartNode, to: endNid,
+              mode: draftPipeKind, material: draftMat, dn_mm: draftDn, length_m: Math.max(dist, 5.0)
+            }});
+            const poly = L.polyline([uPt, [lat, lon]], {{
+              color: draftPipeKind === 'force_main' ? '#38bdf8' : '#34d399',
+              weight: 4,
+              dashArray: draftPipeKind === 'force_main' ? '8, 6' : null
+            }}).addTo(map);
+            poly.bindPopup(`<b>${{pid}}</b> (${{pipeStartNode}} → ${{endNid}}) | DN${{draftDn}} ${{draftMat}} | ${{dist}} m`);
+            document.getElementById('statusText').innerText = `Dropped ${{endNid}} & drew ${{pid}} (${{dist}} m). Click "Save Map Edits".`;
+            pipeStartNode = endNid;
+            document.getElementById('hintSub').innerHTML = `Chain continues from <b>${{endNid}}</b> — click next spot/node or switch tool.`;
+          }} else {{
+            document.getElementById('statusText').innerText = `Lat: ${{lat.toFixed(6)}}, Lon: ${{lon.toFixed(6)}}`;
+          }}
         }});
+
+        function pushChanges() {{
+          const payload = {{
+            moved: movedNodeCoords,
+            added_nodes: addedNodes,
+            added_pipes: addedPipes
+          }};
+          window.parent.postMessage({{
+            type: 'streamlit:setComponentValue',
+            value: payload
+          }}, '*');
+          document.getElementById('statusText').innerText = 'Syncing map edits to hydraulic & BOQ engine...';
+        }}
       </script>
     </body>
     </html>
     """
-    st.components.v1.html(html, height=530)
+    return components.html(html, height=545)
 
 
 # ===========================================================================
-# 4. MAIN APP (STARTS BLANK WITH GOOGLE MAPS + LAYOUT DRAWING OVERLAY)
+# 4. MAIN STANDALONE STREAMLIT APP
 # ===========================================================================
 
 st.set_page_config(
-    page_title="Sewerline Design & Costing Studio (Google Maps + Layout Overlay)",
+    page_title="Interactive Drag-and-Drop Sewerline & BOQ Studio",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -664,7 +835,7 @@ st.markdown(
     """
     <style>
     .stApp { background-color: #0b1220; color: #e2e8f0; }
-    .block-container { padding-top: 0.85rem; padding-bottom: 1.1rem; max-width: 100%; }
+    .block-container { padding-top: 0.8rem; padding-bottom: 1.1rem; max-width: 100%; }
     .panel-card {
         background: #111b2e; border: 1px solid #233350; border-radius: 10px;
         padding: 12px 14px; margin-bottom: 10px;
@@ -691,15 +862,23 @@ st.markdown(
 )
 
 if "model" not in st.session_state:
-    # Starts completely BLANK on Google Maps so designer builds from scratch or overlays a layout drawing
     st.session_state.model = build_blank_model(center_lat=5.2831, center_lon=115.2308)
+if "overlay_bytes" not in st.session_state:
+    st.session_state.overlay_bytes = None
+if "overlay_span_m" not in st.session_state:
+    st.session_state.overlay_span_m = 250.0
+if "overlay_opacity" not in st.session_state:
+    st.session_state.overlay_opacity = 0.65
+if "overlay_offset_x" not in st.session_state:
+    st.session_state.overlay_offset_x = 0.0
+if "overlay_offset_y" not in st.session_state:
+    st.session_state.overlay_offset_y = 0.0
 
 model: NetworkModel = st.session_state.model
 
-# Top Header & Controls
 h1, h2, h3, h4 = st.columns([2.7, 1.1, 1.0, 0.7])
 with h1:
-    st.markdown("### SEWERLINE DESIGN & COSTING STUDIO — GOOGLE MAPS & LAYOUT OVERLAY")
+    st.markdown("### INTERACTIVE SEWERLINE DESIGN & COSTING STUDIO (DRAG-AND-DROP ON GOOGLE MAPS)")
 with h2:
     model.config.map_layer = st.selectbox(
         "Map Layer",
@@ -719,14 +898,12 @@ with h4:
         st.session_state.model = build_blank_model(model.config.map_center_lat, model.config.map_center_lon)
         st.rerun()
 
-# Action Toolbar
-action = st.radio(
-    "Design Tool",
+tool_mode = st.radio(
+    "Interactive Mode",
     [
-        "Map & Overlay View",
-        "Add Manhole / Node",
-        "Draw Gravity Pipe",
-        "Draw Force Main",
+        "Drag Pins & Inspect",
+        "Drop Node on Click",
+        "Drag-Draw Pipe",
         "Overlay Layout Drawing",
         "Map Location",
     ],
@@ -734,17 +911,24 @@ action = st.radio(
     label_visibility="collapsed",
 )
 
-# Overlay image state
-if "overlay_bytes" not in st.session_state:
-    st.session_state.overlay_bytes = None
-if "overlay_span_m" not in st.session_state:
-    st.session_state.overlay_span_m = 250.0
-if "overlay_opacity" not in st.session_state:
-    st.session_state.overlay_opacity = 0.65
-if "overlay_offset_x" not in st.session_state:
-    st.session_state.overlay_offset_x = 0.0
-if "overlay_offset_y" not in st.session_state:
-    st.session_state.overlay_offset_y = 0.0
+# Quick preset selectors right under toolbar for friction-free placement
+q1, q2, q3, q4 = st.columns(4)
+draft_kind = q1.selectbox(
+    "Node / Pipe Kind",
+    ["gravity", "force_main", "manhole", "pump_station", "stp"],
+    index=0,
+)
+draft_mat = q2.selectbox(
+    "Pipe Material",
+    ["VC", "PVC-U", "HDPE_Solid", "RC", "DI", "GRP", "Steel"],
+    index=0,
+)
+draft_dn = int(q3.selectbox(
+    "Pipe Size DN (mm)",
+    [150, 200, 225, 250, 300, 375, 450, 600, 750, 900],
+    index=2,
+))
+draft_pe = float(q4.number_input("Node Catchment PE", value=250.0, min_value=0.0, step=25.0))
 
 pe_cum, pipe_results, issues = compute_network_hydraulics(model)
 issue_map: dict[str, str] = {}
@@ -758,87 +942,30 @@ for iss in issues:
 left_col, right_col = st.columns([2.15, 1.0], gap="medium")
 
 with left_col:
-    if action == "Map Location":
-        with st.expander("Set Google Maps Center Coordinates", expanded=True):
+    if tool_mode == "Map Location":
+        with st.expander("Center Google Maps on Your Site", expanded=True):
             c1, c2, c3 = st.columns([1.2, 1.2, 1.0])
             new_lat = c1.number_input("Center Latitude", value=float(model.config.map_center_lat), format="%.6f")
             new_lon = c2.number_input("Center Longitude", value=float(model.config.map_center_lon), format="%.6f")
-            if c3.button("Apply Map Center", type="primary"):
+            if c3.button("Go to Location", type="primary"):
                 model.config.map_center_lat = new_lat
                 model.config.map_center_lon = new_lon
                 st.rerun()
 
-    elif action == "Overlay Layout Drawing":
+    elif tool_mode == "Overlay Layout Drawing":
         with st.expander("Upload & Align Sewerage Layout Drawing (PNG / JPG)", expanded=True):
-            up_file = st.file_uploader("Upload sewerage layout plan image", type=["png", "jpg", "jpeg"])
+            up_file = st.file_uploader("Upload sewerage layout drawing", type=["png", "jpg", "jpeg"])
             if up_file is not None:
                 st.session_state.overlay_bytes = up_file.getvalue()
             c1, c2, c3, c4 = st.columns(4)
             st.session_state.overlay_span_m = c1.number_input("Drawing Width (m)", value=float(st.session_state.overlay_span_m), min_value=20.0, max_value=5000.0, step=10.0)
-            st.session_state.overlay_opacity = c2.slider("Overlay Opacity", min_value=0.1, max_value=1.0, value=float(st.session_state.overlay_opacity), step=0.05)
-            st.session_state.overlay_offset_x = c3.number_input("Shift East/West (m)", value=float(st.session_state.overlay_offset_x), step=5.0)
-            st.session_state.overlay_offset_y = c4.number_input("Shift North/South (m)", value=float(st.session_state.overlay_offset_y), step=5.0)
-            if st.session_state.overlay_bytes and st.button("Remove Drawing Overlay"):
+            st.session_state.overlay_opacity = c2.slider("Opacity", min_value=0.1, max_value=1.0, value=float(st.session_state.overlay_opacity), step=0.05)
+            st.session_state.overlay_offset_x = c3.number_input("Shift E/W (m)", value=float(st.session_state.overlay_offset_x), step=5.0)
+            st.session_state.overlay_offset_y = c4.number_input("Shift N/S (m)", value=float(st.session_state.overlay_offset_y), step=5.0)
+            if st.session_state.overlay_bytes and st.button("Clear Drawing Overlay"):
                 st.session_state.overlay_bytes = None
                 st.rerun()
 
-    elif action == "Add Manhole / Node":
-        with st.expander("Add Manhole / Chamber / SPS / STP", expanded=True):
-            c1, c2, c3, c4 = st.columns(4)
-            nid = c1.text_input("Node ID", value=f"MH-{len(model.nodes)+1:02d}")
-            kind = c2.selectbox("Node Kind", ["manhole", "inspection_chamber", "pump_station", "stp", "outfall"])
-            gl = c3.number_input("Ground Level GL (m)", value=12.0, step=0.1)
-            il = c4.number_input("Invert Out IL (m)", value=10.2, step=0.1)
-
-            c5, c6, c7, c8 = st.columns(4)
-            use_latlon = c5.checkbox("Enter Lat/Lon", value=True)
-            lpe = c6.number_input("Local PE", value=250.0, min_value=0.0, step=25.0)
-            if use_latlon:
-                n_lat = c7.number_input("Latitude", value=float(model.config.map_center_lat), format="%.6f")
-                n_lon = c8.number_input("Longitude", value=float(model.config.map_center_lon), format="%.6f")
-                xm, ym = latlon_to_xy(n_lat, n_lon, model.config.map_center_lat, model.config.map_center_lon)
-            else:
-                xm = c7.number_input("Local X (m)", value=50.0, step=5.0)
-                ym = c8.number_input("Local Y (m)", value=50.0, step=5.0)
-                n_lat, n_lon = xy_to_latlon(xm, ym, model.config.map_center_lat, model.config.map_center_lon)
-
-            if st.button("Place Node on Map", type="primary"):
-                model.nodes[nid] = NodeData(
-                    nid, kind=kind, x_m=xm, y_m=ym, lat=n_lat, lon=n_lon,
-                    gl_m=gl, il_out_m=il, local_pe=lpe,
-                )
-                st.rerun()
-
-    elif action in ("Draw Gravity Pipe", "Draw Force Main"):
-        with st.expander(f"{action}", expanded=True):
-            nids = list(model.nodes.keys())
-            if len(nids) < 2:
-                st.warning("Add at least 2 nodes on the map first so you can connect them with a pipe.")
-            else:
-                c1, c2, c3, c4, c5 = st.columns(5)
-                pid = c1.text_input("Pipe ID", value=f"P-{len(model.pipes)+1:02d}")
-                fn = c2.selectbox("Upstream / From", nids, index=0)
-                tn = c3.selectbox("Downstream / To", nids, index=min(1, len(nids) - 1))
-                mat_opts = ["VC", "PVC-U", "RC", "GRP", "HDPE_Solid"] if action == "Draw Gravity Pipe" else ["HDPE_Solid", "DI", "Steel"]
-                mat = c4.selectbox("Material", mat_opts)
-                dn = c5.selectbox("DN (mm)", [150, 200, 225, 250, 300, 375, 450, 600, 750, 900], index=2)
-
-                u, d = model.nodes[fn], model.nodes[tn]
-                auto_len = round(math.hypot(d.x_m - u.x_m, d.y_m - u.y_m), 1)
-                c6, c7, c8 = st.columns(3)
-                plen = c6.number_input("Length (m)", value=float(max(auto_len, 10.0)), min_value=1.0, step=5.0)
-                il_u = c7.number_input("IL Up (m)", value=float(u.il_out_m), step=0.1)
-                il_d = c8.number_input("IL Down (m)", value=float(d.il_out_m), step=0.1)
-
-                if st.button("Add Pipe to Map", type="primary"):
-                    mode = "gravity" if action == "Draw Gravity Pipe" else "force_main"
-                    model.pipes[pid] = PipeData(
-                        pid, fn, tn, mode=mode, material=mat, dn_mm=int(dn),
-                        length_m=plen, il_up_m=il_u, il_down_m=il_d,
-                    )
-                    st.rerun()
-
-    # Prepare overlay image & geographic bounds if uploaded
     overlay_pil: Image.Image | None = None
     overlay_bounds: tuple[float, float, float, float] | None = None
     if st.session_state.overlay_bytes is not None:
@@ -855,7 +982,7 @@ with left_col:
         n_lat, e_lon = xy_to_latlon(x1, y1, model.config.map_center_lat, model.config.map_center_lon)
         overlay_bounds = (s_lat, w_lon, n_lat, e_lon)
 
-    render_google_map_canvas(
+    render_interactive_drag_map(
         model=model,
         pe_cum=pe_cum,
         pipe_results=pipe_results,
@@ -863,36 +990,46 @@ with left_col:
         overlay_pil=overlay_pil,
         overlay_bounds=overlay_bounds,
         overlay_opacity=float(st.session_state.overlay_opacity),
+        tool_mode=tool_mode,
+        draft_pipe_kind=draft_kind,
+        draft_material=draft_mat,
+        draft_dn=draft_dn,
+        draft_pe=draft_pe,
     )
 
-    tab_hyd, tab_val, tab_edit = st.tabs(["Hydraulic Results", "MSIG Validation", "Edit Elements"])
-    with tab_hyd:
-        if pipe_results:
-            st.dataframe(pd.DataFrame([{"pipe_id": pid, **res} for pid, res in pipe_results.items()]), use_container_width=True, height=190)
-        else:
-            st.info("No pipes placed yet. Add nodes and draw a gravity pipe or force main above.")
-    with tab_val:
-        if issues:
-            st.dataframe(pd.DataFrame([vars(i) for i in issues]), use_container_width=True, height=190)
-        elif model.pipes or model.nodes:
-            st.success("All MSIG compliance checks passed.")
-        else:
-            st.info("Canvas is currently blank — ready for design input.")
-    with tab_edit:
-        if model.pipes:
-            ep_id = st.selectbox("Select Pipe", list(model.pipes.keys()), key="ed_pipe")
-            ep = model.pipes[ep_id]
-            c1, c2, c3 = st.columns(3)
-            ep.length_m = c1.number_input("Length (m)", value=float(ep.length_m), min_value=1.0, step=5.0)
-            ep.il_up_m = c2.number_input("IL Up (m)", value=float(ep.il_up_m or 10.0), step=0.1)
-            ep.il_down_m = c3.number_input("IL Down (m)", value=float(ep.il_down_m or 9.0), step=0.1)
+    # Manual / fine-tune elevation & PE sync bar (no manual coordinate typing needed)
+    with st.expander("Fine-Tune Elevations (GL / IL), PE & Sync Pipe Lengths", expanded=False):
+        if st.button("Auto-Update All Pipe Lengths from Map Positions"):
+            sync_pipe_lengths_from_nodes(model)
+            st.rerun()
         if model.nodes:
-            en_id = st.selectbox("Select Node", list(model.nodes.keys()), key="ed_node")
+            en_id = st.selectbox("Node to Fine-Tune", list(model.nodes.keys()), key="ft_node")
             en = model.nodes[en_id]
             c1, c2, c3 = st.columns(3)
-            en.gl_m = c1.number_input("GL (m)", value=float(en.gl_m), step=0.1)
-            en.il_out_m = c2.number_input("IL Out (m)", value=float(en.il_out_m), step=0.1)
+            en.gl_m = c1.number_input("Ground Level GL (m)", value=float(en.gl_m), step=0.1)
+            en.il_out_m = c2.number_input("Invert Out IL (m)", value=float(en.il_out_m), step=0.1)
             en.local_pe = c3.number_input("Local PE", value=float(en.local_pe), min_value=0.0, step=25.0)
+        if model.pipes:
+            ep_id = st.selectbox("Pipe to Fine-Tune", list(model.pipes.keys()), key="ft_pipe")
+            ep = model.pipes[ep_id]
+            c1, c2, c3 = st.columns(3)
+            ep.il_up_m = c1.number_input("IL Up (m)", value=float(ep.il_up_m or 10.2), step=0.1)
+            ep.il_down_m = c2.number_input("IL Down (m)", value=float(ep.il_down_m or 9.8), step=0.1)
+            ep.length_m = c3.number_input("Pipe Length (m)", value=float(ep.length_m), min_value=1.0, step=1.0)
+
+    tab_hyd, tab_val = st.tabs(["Hydraulic Results", "MSIG Validation"])
+    with tab_hyd:
+        if pipe_results:
+            st.dataframe(pd.DataFrame([{"pipe_id": pid, **res} for pid, res in pipe_results.items()]), use_container_width=True, height=195)
+        else:
+            st.info("Switch to 'Drop Node on Click' or 'Drag-Draw Pipe' above and click on the map to build your network.")
+    with tab_val:
+        if issues:
+            st.dataframe(pd.DataFrame([vars(i) for i in issues]), use_container_width=True, height=195)
+        elif model.nodes or model.pipes:
+            st.success("All MSIG Vol. 1 & Vol. 3 checks passed.")
+        else:
+            st.info("Map starts blank — drop nodes or overlay your layout drawing to start.")
 
 with right_col:
     st.markdown('<div class="panel-title">Integrated Costing & BOQ Engine</div>', unsafe_allow_html=True)
@@ -967,32 +1104,6 @@ with right_col:
         unsafe_allow_html=True,
     )
 
-    c1, c2 = st.columns(2)
-    with c1:
-        cap_fig = go.Figure(go.Bar(
-            x=["Earth", "Pipes", "MH", "SPS", "STP"],
-            y=[tot_excav + tot_bedding, tot_pipes, tot_mh, tot_sps, tot_stp],
-            marker_color=["#38bdf8", "#34d399", "#a78bfa", "#fbbf24", "#f472b6"],
-        ))
-        cap_fig.update_layout(
-            title=dict(text="CapEx", font=dict(size=11)), template="plotly_dark",
-            paper_bgcolor="#111b2e", plot_bgcolor="#111b2e", height=165,
-            margin=dict(l=6, r=6, t=26, b=6), yaxis=dict(showticklabels=False),
-        )
-        st.plotly_chart(cap_fig, use_container_width=True)
-
-    with c2:
-        lcc_fig = go.Figure(go.Scatter(
-            x=years, y=cum_lcc, mode="lines+markers",
-            line=dict(color="#38bdf8", width=2), marker=dict(size=4),
-        ))
-        lcc_fig.update_layout(
-            title=dict(text="50-Yr NPV", font=dict(size=11)), template="plotly_dark",
-            paper_bgcolor="#111b2e", plot_bgcolor="#111b2e", height=165,
-            margin=dict(l=6, r=6, t=26, b=6), yaxis=dict(showticklabels=False),
-        )
-        st.plotly_chart(lcc_fig, use_container_width=True)
-
     st.markdown('<div class="panel-title">Live BOQ Monitor</div>', unsafe_allow_html=True)
     boq_rows = [
         {"Item": "1.1", "Description": "Trench Excavation", "Qty": round(boq_excav_vol, 1), "Unit": "m³", "Total (RM)": round(tot_excav, 0)},
@@ -1007,7 +1118,7 @@ with right_col:
         })
         idx += 1
     boq_rows.append({"Item": f"1.{idx}", "Description": "Precast Manholes", "Qty": mh_count, "Unit": "nr", "Total (RM)": round(tot_mh, 0)})
-    st.dataframe(pd.DataFrame(boq_rows), use_container_width=True, height=190)
+    st.dataframe(pd.DataFrame(boq_rows), use_container_width=True, height=220)
 
 err_count = sum(1 for i in issues if i.severity == "ERROR")
 warn_count = sum(1 for i in issues if i.severity == "WARNING")
@@ -1020,7 +1131,7 @@ hyd_badge = (
 st.markdown(
     f"""
     <div class="status-bar">
-        <span><span class="badge-ok">●</span> Google Maps Active</span>
+        <span><span class="badge-ok">●</span> Drag-and-Drop Map Ready</span>
         <span>Nodes: <b>{len(model.nodes)}</b> | Pipes: <b>{len(model.pipes)}</b></span>
         <span>{hyd_badge}</span>
         <span>CapEx: <b>RM {total_capex:,.0f}</b> | 50-Yr NPV: <b>RM {npv_50yr:,.0f}</b></span>
