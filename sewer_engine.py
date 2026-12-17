@@ -812,7 +812,7 @@ def render_interactive_drag_map(
       <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
       <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
       <style>
-        html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 530px; background: #0b1220; border-radius: 10px; }}
+        html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 470px; background: #0b1220; border-radius: 10px; }}
         .hud-top {{
           position: absolute; top: 10px; right: 10px; z-index: 1000;
           background: rgba(15, 23, 42, 0.92); color: #e2e8f0; border: 1px solid #38bdf8;
@@ -842,8 +842,10 @@ def render_interactive_drag_map(
         <span id="hintSub">Press &amp; drag from any MH pin to another MH pin to draw a live pipe line.</span>
       </div>
       <div class="hud-bottom">
-        <span id="statusText">MH-to-MH drag-draw ready</span>
+        <span id="statusText">Select <b>Drag-Draw Pipe</b>, then press &amp; drag from Point A to Point B</span>
+        <button id="copyDrawnBtn" onclick="copyDrawnJson()" style="margin-left:10px;padding:2px 8px;border-radius:4px;border:1px solid #38bdf8;background:#1e293b;color:#7dd3fc;cursor:pointer;font-size:11px;">Copy Drawn JSON (0)</button>
       </div>
+      <textarea id="drawnJsonArea" style="display:none;"></textarea>
       <script>
         const cLat = {c_lat};
         const cLon = {c_lon};
@@ -957,10 +959,24 @@ def render_interactive_drag_map(
           );
           polylinesById[pid] = poly;
 
+          const btn = document.getElementById('copyDrawnBtn');
+          if (btn) btn.innerText = `Copy Drawn JSON (${{addedPipes.length}})`;
+          const area = document.getElementById('drawnJsonArea');
+          if (area) area.value = JSON.stringify({{ added_nodes: addedNodes, added_pipes: addedPipes }});
           document.getElementById('statusText').innerText =
             `Drawn ${{pid}}: ${{fromId}} → ${{targetId}} (DN${{draftDn}} ${{draftMat}}, ${{dist}} m) | Total new lines: ${{addedPipes.length}}`;
           document.getElementById('hintSub').innerHTML =
-            `Drew <b>${{fromId}} → ${{targetId}}</b> (${{dist}} m). Drag another MH-to-MH line or sync to Pipe Manager.`;
+            `Drew <b>${{fromId}} → ${{targetId}}</b> (${{dist}} m). Click <b>Copy Drawn JSON</b> and paste below to commit into Python model.`;
+        }}
+
+        function copyDrawnJson() {{
+          const payload = JSON.stringify({{ added_nodes: addedNodes, added_pipes: addedPipes }});
+          const area = document.getElementById('drawnJsonArea');
+          if (area) area.value = payload;
+          if (navigator.clipboard && navigator.clipboard.writeText) {{
+            navigator.clipboard.writeText(payload).catch(() => {{}});
+          }}
+          prompt('Copy this drawn pipe JSON and paste it into "Import Drag-Drawn Pipes from Map" below:', payload);
         }}
 
         function addDraggableMarker(nObj, isNew) {{
@@ -1084,6 +1100,25 @@ def render_interactive_drag_map(
           }}
         }});
 
+        map.on('mousedown', function(e) {{
+          if (isPipeDragMode && !isDrawingLine) {{
+            const ptAId = `MH-${{nodesData.length + addedNodes.length + 1}}`;
+            const nodeA = {{
+              id: ptAId, kind: 'manhole', lat: e.latlng.lat, lon: e.latlng.lng,
+              gl: 12.0, il: 10.2, depth: 1.8, pe: draftPe, adders: 0, color: '#34d399'
+            }};
+            addedNodes.push(nodeA);
+            addDraggableMarker(nodeA, true);
+            isDrawingLine = true;
+            dragStartNode = ptAId;
+            previewLine = L.polyline([[e.latlng.lat, e.latlng.lng], [e.latlng.lat, e.latlng.lng]], {{
+              color: '#38bdf8', weight: 4, dashArray: '6, 6'
+            }}).addTo(map);
+            document.getElementById('hintSub').innerHTML =
+              `Point A (<b>${{ptAId}}</b>) placed — drag cursor to Point B and release.`;
+          }}
+        }});
+
         map.on('click', function(e) {{
           const lat = e.latlng.lat;
           const lon = e.latlng.lng;
@@ -1103,7 +1138,7 @@ def render_interactive_drag_map(
     </body>
     </html>
     """
-    components.html(html, height=540)
+    components.html(html, height=480)
 
 
 # ===========================================================================
@@ -1119,28 +1154,88 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .stApp { background-color: #0b1220; color: #e2e8f0; }
-    .block-container { padding-top: 0.75rem; padding-bottom: 1.1rem; max-width: 100%; }
+    .stApp {
+        background: radial-gradient(circle at 12% 0%, #13223b 0%, #0b1220 55%, #070c16 100%);
+        color: #e2e8f0;
+    }
+    .block-container {
+        padding-top: 0.55rem;
+        padding-bottom: 1.2rem;
+        padding-left: 1.1rem;
+        padding-right: 1.1rem;
+        max-width: 100%;
+    }
+    .studio-header {
+        background: linear-gradient(90deg, rgba(17, 27, 46, 0.95) 0%, rgba(15, 34, 58, 0.92) 100%);
+        border: 1px solid #263b5e;
+        border-radius: 10px;
+        padding: 8px 14px;
+        margin-bottom: 6px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    }
+    .studio-title {
+        font-size: 1.05rem;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        color: #f8fafc;
+        margin: 0;
+        line-height: 1.25;
+    }
+    .studio-subtitle {
+        font-size: 0.74rem;
+        color: #7dd3fc;
+        margin-top: 2px;
+    }
     .panel-card {
-        background: #111b2e; border: 1px solid #233350; border-radius: 10px;
-        padding: 12px 14px; margin-bottom: 10px;
+        background: rgba(17, 27, 46, 0.92);
+        border: 1px solid #233350;
+        border-radius: 10px;
+        padding: 10px 13px;
+        margin-bottom: 9px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
     }
     .panel-title {
-        font-size: 0.78rem; font-weight: 700; letter-spacing: 0.06em;
-        color: #7dd3fc; text-transform: uppercase; margin-bottom: 6px;
+        font-size: 0.75rem;
+        font-weight: 700;
+        letter-spacing: 0.07em;
+        color: #7dd3fc;
+        text-transform: uppercase;
+        margin-bottom: 6px;
+        border-bottom: 1px solid #1d2c47;
+        padding-bottom: 4px;
     }
     .kpi-row {
-        display: flex; justify-content: space-between; font-size: 0.84rem;
-        padding: 2px 0; border-bottom: 1px dashed #1e2d48;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 0.83rem;
+        padding: 3px 0;
+        border-bottom: 1px dashed #1e2d48;
+    }
+    .kpi-row:last-child {
+        border-bottom: none;
+        padding-top: 5px;
     }
     .status-bar {
-        background: #0f172a; border: 1px solid #233350; border-radius: 8px;
-        padding: 8px 14px; font-size: 0.82rem; display: flex; flex-wrap: wrap;
-        justify-content: space-between; gap: 12px; margin-top: 10px; color: #cbd5e1;
+        background: #0f172a;
+        border: 1px solid #263b5e;
+        border-radius: 8px;
+        padding: 8px 14px;
+        font-size: 0.82rem;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+        margin-top: 10px;
+        color: #cbd5e1;
     }
     .badge-ok { color: #34d399; font-weight: 600; }
     .badge-warn { color: #fbbf24; font-weight: 600; }
     .badge-err { color: #f87171; font-weight: 600; }
+    div[data-testid="stFileUploader"] section {
+        padding: 0.35rem 0.6rem;
+        min-height: unset;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -1246,9 +1341,17 @@ if "pipe_seq" not in st.session_state:
 model: NetworkModel = st.session_state.model
 rates: dict[str, Any] = st.session_state.rates
 
-h1, h2, h3, h4, h5 = st.columns([2.3, 1.0, 0.95, 0.85, 0.75])
-with h1:
-    st.markdown("### SEWERLINE DESIGN STUDIO — GOOGLE MAPS, MSIG VOL. 1 & 3, FORECAST, LONG-SECTION & ML")
+st.markdown(
+    """
+    <div class="studio-header">
+        <div class="studio-title">SEWERLINE DESIGN STUDIO</div>
+        <div class="studio-subtitle">Google Maps Layout · MSIG Vol. 1 &amp; 3 Hydraulics · Future PE Forecast · Longitudinal Section · ML Cost Calibration</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+h2, h3, h4_save, h4_load, h5 = st.columns([1.35, 1.15, 0.85, 1.25, 0.85])
 with h2:
     model.config.map_layer = st.selectbox(
         "Map Layer",
@@ -1263,7 +1366,7 @@ with h3:
         index=0 if model.config.guideline_mode == "MSIG_V1_ADDENDUM" else 1,
         label_visibility="collapsed",
     )
-with h4:
+with h4_save:
     st.download_button(
         "Save JSON",
         data=serialize_model_json(model),
@@ -1271,6 +1374,7 @@ with h4:
         mime="application/json",
         use_container_width=True,
     )
+with h4_load:
     up_json = st.file_uploader("Load JSON", type=["json"], label_visibility="collapsed", key="json_layout_uploader")
     if up_json is not None:
         json_sig = f"{up_json.name}_{up_json.size}"
@@ -1285,17 +1389,23 @@ with h5:
         st.session_state.pipe_seq = 1
         st.rerun()
 
-# Quick Checkpoint Save / Restore bar so placed MH, IC & pipes are preserved in session
-snap_c1, snap_c2, snap_c3 = st.columns([1.4, 0.9, 1.4])
-snap_name = snap_c1.text_input("Checkpoint Label", value="Site Layout v1", label_visibility="collapsed")
-if snap_c2.button("Save Checkpoint", use_container_width=True):
-    st.session_state.saved_snapshots[snap_name.strip() or "Default"] = serialize_model_json(model)
-    st.toast(f"Saved checkpoint '{snap_name}' ({len(model.nodes)} nodes, {len(model.pipes)} pipes).")
+# Compact single-row Checkpoint Save / Restore bar
 if st.session_state.saved_snapshots:
+    snap_c1, snap_c2, snap_c3, snap_c4 = st.columns([1.3, 0.9, 1.2, 0.9])
+    snap_name = snap_c1.text_input("Checkpoint Label", value="Site Layout v1", label_visibility="collapsed")
+    if snap_c2.button("Save Checkpoint", use_container_width=True):
+        st.session_state.saved_snapshots[snap_name.strip() or "Default"] = serialize_model_json(model)
+        st.toast(f"Saved checkpoint '{snap_name}' ({len(model.nodes)} nodes, {len(model.pipes)} pipes).")
     chosen_snap = snap_c3.selectbox("Restore Saved Checkpoint", list(st.session_state.saved_snapshots.keys()), label_visibility="collapsed")
-    if st.button("Load Selected Checkpoint"):
+    if snap_c4.button("Load Checkpoint", use_container_width=True):
         st.session_state.model = deserialize_model_json(st.session_state.saved_snapshots[chosen_snap], model)
         st.rerun()
+else:
+    snap_c1, snap_c2, _ = st.columns([1.5, 1.0, 2.5])
+    snap_name = snap_c1.text_input("Checkpoint Label", value="Site Layout v1", label_visibility="collapsed")
+    if snap_c2.button("Save Checkpoint", use_container_width=True):
+        st.session_state.saved_snapshots[snap_name.strip() or "Default"] = serialize_model_json(model)
+        st.toast(f"Saved checkpoint '{snap_name}' ({len(model.nodes)} nodes, {len(model.pipes)} pipes).")
 
 tool_mode = st.radio(
     "Interactive Mode",
@@ -1514,6 +1624,48 @@ with left_col:
                 pp.il_down_m = pe6.number_input("IL Downstream (m)", value=float(pp.il_down_m if pp.il_down_m is not None else 9.8), step=0.1, key=f"pild_{sel_pid}")
             else:
                 st.info("Place at least 2 nodes (MH or Inspection Chamber) to connect a pipe.")
+
+            with st.expander("Import Drag-Drawn Pipes from Map (Point A → Point B)", expanded=False):
+                raw_drawn = st.text_area("Paste Drawn JSON from Map", height=75, key="paste_drawn_pipes_json")
+                if st.button("Commit Drawn Pipes into Network Model", key="commit_drawn_pipes_btn"):
+                    try:
+                        parsed = json.loads(raw_drawn)
+                        for an in parsed.get("added_nodes", []):
+                            nid_new = an["id"]
+                            if nid_new not in model.nodes:
+                                x_m, y_m = latlon_to_xy(float(an["lat"]), float(an["lon"]), model.config.map_center_lat, model.config.map_center_lon)
+                                model.nodes[nid_new] = NodeData(
+                                    node_id=nid_new,
+                                    kind=an.get("kind", "manhole"),
+                                    x_m=x_m,
+                                    y_m=y_m,
+                                    lat=float(an["lat"]),
+                                    lon=float(an["lon"]),
+                                    gl_m=float(an.get("gl", 12.0)),
+                                    il_out_m=float(an.get("il", 10.2)),
+                                    local_pe=float(an.get("pe", draft_pe)),
+                                )
+                        for ap in parsed.get("added_pipes", []):
+                            pid_new = ap["id"]
+                            if pid_new in model.pipes:
+                                pid_new = f"P-{len(model.pipes) + 1}"
+                            u_obj = model.nodes.get(ap["from_node"])
+                            d_obj = model.nodes.get(ap["to_node"])
+                            model.pipes[pid_new] = PipeData(
+                                pipe_id=pid_new,
+                                from_node=ap["from_node"],
+                                to_node=ap["to_node"],
+                                mode=ap.get("mode", "gravity"),
+                                material=ap.get("material", draft_mat),
+                                dn_mm=int(ap.get("dn_mm", draft_dn)),
+                                length_m=float(ap.get("length_m", 25.0)),
+                                il_up_m=u_obj.il_out_m if u_obj else 10.2,
+                                il_down_m=d_obj.il_out_m if d_obj else 9.9,
+                            )
+                        st.success("Committed drag-drawn pipes into model.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not parse drawn pipe JSON: {exc}")
 
         with mgr_tab3:
             ad_mh, ad_p = st.columns(2)
