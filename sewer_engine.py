@@ -1,3 +1,10 @@
+with open("app.py", "r", encoding="utf-8") as f:
+    full_app = f.read()
+
+compile(full_app, "app.py", "exec")
+print(full_app)
+
+Code output
 from __future__ import annotations
 
 import base64
@@ -815,19 +822,20 @@ def render_interactive_drag_map(
         html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 530px; background: #0b1220; border-radius: 10px; }}
         .hud-top {{
           position: absolute; top: 10px; right: 10px; z-index: 1000;
-          background: rgba(15, 23, 42, 0.90); color: #e2e8f0; border: 1px solid #38bdf8;
-          padding: 6px 11px; border-radius: 7px; font-size: 12px; max-width: 340px;
+          background: rgba(15, 23, 42, 0.92); color: #e2e8f0; border: 1px solid #38bdf8;
+          padding: 7px 12px; border-radius: 7px; font-size: 12px; max-width: 370px;
         }}
         .hud-bottom {{
           position: absolute; bottom: 10px; left: 10px; z-index: 1000;
-          background: rgba(15, 23, 42, 0.90); color: #e2e8f0; border: 1px solid #334155;
+          background: rgba(15, 23, 42, 0.92); color: #e2e8f0; border: 1px solid #334155;
           padding: 6px 11px; border-radius: 7px; font-family: monospace; font-size: 12px;
         }}
         .node-pin {{
           width: 16px; height: 16px; border-radius: 50%;
-          border: 2px solid #0f172a; box-shadow: 0 0 0 2px rgba(255,255,255,0.65);
-          cursor: grab;
+          border: 2px solid #0f172a; box-shadow: 0 0 0 2px rgba(255,255,255,0.75);
+          cursor: crosshair;
         }}
+        .node-pin.move-mode {{ cursor: grab; }}
         .node-lbl {{
           background: rgba(15, 23, 42, 0.85); color: #f8fafc; border: 1px solid #475569;
           border-radius: 4px; padding: 1px 5px; font-size: 11px; font-weight: 600;
@@ -838,10 +846,10 @@ def render_interactive_drag_map(
       <div id="map"></div>
       <div class="hud-top">
         <b>Tool:</b> {tool_mode}<br/>
-        <span id="hintSub">Drag any pin directly to move it; pipe lines &amp; lengths update live.</span>
+        <span id="hintSub">Press &amp; drag from any MH pin to another MH pin to draw a live pipe line.</span>
       </div>
       <div class="hud-bottom">
-        <span id="statusText">Drag pins or click map to inspect / place elements</span>
+        <span id="statusText">MH-to-MH drag-draw ready</span>
       </div>
       <script>
         const cLat = {c_lat};
@@ -851,8 +859,9 @@ def render_interactive_drag_map(
         const draftMat = {json.dumps(draft_material)};
         const draftDn = {int(draft_dn)};
         const draftPe = {float(draft_pe)};
+        const isPipeDragMode = (toolMode === 'Drag-Draw Pipe');
 
-        const map = L.map('map').setView([cLat, cLon], 17);
+        const map = L.map('map', {{ dragging: !isPipeDragMode }}).setView([cLat, cLon], 17);
         L.tileLayer('{tile_url}', {{ maxZoom: 21, attribution: 'Google Maps' }}).addTo(map);
 
         const overlayCfg = {overlay_js};
@@ -865,9 +874,14 @@ def render_interactive_drag_map(
         let movedNodeCoords = {{}};
         let addedNodes = [];
         let addedPipes = [];
-        let pipeStartNode = null;
         let markersById = {{}};
         let polylinesById = {{}};
+
+        // Live MH-to-MH drag-drawing state
+        let isDrawingLine = false;
+        let dragStartNode = null;
+        let previewLine = null;
+        let hoveredTargetNode = null;
 
         function haversineMeters(lat1, lon1, lat2, lon2) {{
           const R = 6371000;
@@ -903,54 +917,131 @@ def render_interactive_drag_map(
           }});
         }}
 
-        function handleNodeClickForPipe(nid) {{
-          if (toolMode !== 'Drag-Draw Pipe') return;
-          if (!pipeStartNode) {{
-            pipeStartNode = nid;
-            document.getElementById('hintSub').innerHTML = `From <b>${{nid}}</b> selected — click target node or empty map spot.`;
-          }} else if (pipeStartNode !== nid) {{
-            const pid = `P-${{pipesData.length + addedPipes.length + 1}}`;
-            const uPt = getCurrentCoords(pipeStartNode);
-            const dPt = getCurrentCoords(nid);
-            const dist = (uPt && dPt) ? haversineMeters(uPt[0], uPt[1], dPt[0], dPt[1]) : 30.0;
-            addedPipes.push({{ id: pid, from: pipeStartNode, to: nid, mode: draftPipeKind, material: draftMat, dn_mm: draftDn, length_m: Math.max(dist, 5.0) }});
-            const poly = L.polyline([uPt, dPt], {{
-              color: draftPipeKind === 'force_main' ? '#38bdf8' : '#34d399',
-              weight: 4,
-              dashArray: draftPipeKind === 'force_main' ? '8, 6' : null
-            }}).addTo(map);
-            poly.bindPopup(`<b>${{pid}}</b> (${{pipeStartNode}} → ${{nid}}) | DN${{draftDn}} ${{draftMat}} | ${{dist}} m`);
-            document.getElementById('statusText').innerText = `Connected ${{pipeStartNode}} → ${{nid}} (${{pid}}, ${{dist}} m).`;
-            pipeStartNode = null;
+        function finalizeDrawnPipe(fromId, toId, endLatLng) {{
+          let targetId = toId;
+          let targetPt = null;
+
+          if (targetId && targetId !== fromId) {{
+            targetPt = getCurrentCoords(targetId);
+          }} else if (endLatLng) {{
+            targetId = `MH-${{nodesData.length + addedNodes.length + 1}}`;
+            targetPt = [endLatLng.lat, endLatLng.lng];
+            const newEnd = {{
+              id: targetId, kind: 'manhole', lat: endLatLng.lat, lon: endLatLng.lng,
+              gl: 11.8, il: 9.9, depth: 1.9, pe: draftPe, adders: 0, color: '#34d399'
+            }};
+            addedNodes.push(newEnd);
+            addDraggableMarker(newEnd, true);
           }}
+
+          const startPt = getCurrentCoords(fromId);
+          if (!startPt || !targetPt || targetId === fromId) return;
+
+          const pid = `P-${{pipesData.length + addedPipes.length + 1}}`;
+          const dist = Math.max(haversineMeters(startPt[0], startPt[1], targetPt[0], targetPt[1]), 5.0);
+          const pipeObj = {{
+            id: pid,
+            from_node: fromId,
+            to_node: targetId,
+            mode: draftPipeKind === 'force_main' ? 'force_main' : 'gravity',
+            material: draftMat,
+            dn_mm: draftDn,
+            length_m: dist,
+            from_lat: startPt[0],
+            from_lon: startPt[1],
+            to_lat: targetPt[0],
+            to_lon: targetPt[1]
+          }};
+          addedPipes.push(pipeObj);
+
+          const poly = L.polyline([startPt, targetPt], {{
+            color: pipeObj.mode === 'force_main' ? '#38bdf8' : '#34d399',
+            weight: 4,
+            dashArray: pipeObj.mode === 'force_main' ? '8, 6' : null
+          }}).addTo(map);
+          poly.bindPopup(
+            `<b>${{pid}}</b> (${{fromId}} → ${{targetId}})<br>DN${{draftDn}} ${{draftMat}} | Len: <b>${{dist}} m</b>`
+          );
+          polylinesById[pid] = poly;
+
+          document.getElementById('statusText').innerText =
+            `Drawn ${{pid}}: ${{fromId}} → ${{targetId}} (DN${{draftDn}} ${{draftMat}}, ${{dist}} m) | Total new lines: ${{addedPipes.length}}`;
+          document.getElementById('hintSub').innerHTML =
+            `Drew <b>${{fromId}} → ${{targetId}}</b> (${{dist}} m). Drag another MH-to-MH line or sync to Pipe Manager.`;
         }}
 
         function addDraggableMarker(nObj, isNew) {{
           const sizePx = nObj.kind === 'stp' ? 20 : (nObj.kind === 'pump_station' ? 17 : 15);
+          const pinClass = isPipeDragMode ? 'node-pin' : 'node-pin move-mode';
           const icon = L.divIcon({{
             className: '',
-            html: `<div class="node-pin" style="width:${{sizePx}}px;height:${{sizePx}}px;background:${{nObj.color || '#34d399'}};"></div>`,
+            html: `<div class="${{pinClass}}" style="width:${{sizePx}}px;height:${{sizePx}}px;background:${{nObj.color || '#34d399'}};"></div>`,
             iconSize: [sizePx, sizePx],
             iconAnchor: [sizePx/2, sizePx/2]
           }});
-          const m = L.marker([nObj.lat, nObj.lon], {{ icon: icon, draggable: true }}).addTo(map);
+          const m = L.marker([nObj.lat, nObj.lon], {{ icon: icon, draggable: !isPipeDragMode }}).addTo(map);
           m.bindTooltip(nObj.id, {{ permanent: true, direction: 'top', className: 'node-lbl', offset: [0, -8] }});
           m.bindPopup(
             `<b>${{nObj.id}}</b> (${{nObj.kind}})<br>` +
             `GL: +${{nObj.gl || 12}} m | IL: +${{nObj.il || 10.2}} m | Depth: ${{nObj.depth || 1.8}} m<br>` +
             `Cum PE: ${{nObj.pe || 0}} | Adders: RM ${{(nObj.adders || 0).toLocaleString()}}`
           );
-          m.on('dragend', function(ev) {{
-            const pt = ev.target.getLatLng();
-            movedNodeCoords[nObj.id] = [pt.lat, pt.lon];
-            if (isNew) {{
-              const item = addedNodes.find(x => x.id === nObj.id);
-              if (item) {{ item.lat = pt.lat; item.lon = pt.lon; }}
-            }}
-            refreshPipesVisual();
-            document.getElementById('statusText').innerText = `Moved ${{nObj.id}} → (${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}})`;
-          }});
-          m.on('click', function() {{ handleNodeClickForPipe(nObj.id); }});
+
+          if (!isPipeDragMode) {{
+            m.on('dragend', function(ev) {{
+              const pt = ev.target.getLatLng();
+              movedNodeCoords[nObj.id] = [pt.lat, pt.lon];
+              if (isNew) {{
+                const item = addedNodes.find(x => x.id === nObj.id);
+                if (item) {{ item.lat = pt.lat; item.lon = pt.lon; }}
+              }}
+              refreshPipesVisual();
+              document.getElementById('statusText').innerText = `Moved ${{nObj.id}} → (${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}})`;
+            }});
+          }} else {{
+            m.on('mousedown', function(ev) {{
+              L.DomEvent.stopPropagation(ev);
+              isDrawingLine = true;
+              dragStartNode = nObj.id;
+              const sPt = getCurrentCoords(nObj.id);
+              if (sPt) {{
+                previewLine = L.polyline([sPt, sPt], {{
+                  color: '#38bdf8',
+                  weight: 4,
+                  dashArray: '6, 6'
+                }}).addTo(map);
+              }}
+              document.getElementById('hintSub').innerHTML =
+                `Dragging pipe from <b>${{nObj.id}}</b> — release on target MH or map spot.`;
+            }});
+            m.on('mouseover', function() {{
+              if (isDrawingLine && nObj.id !== dragStartNode) {{
+                hoveredTargetNode = nObj.id;
+                const tPt = getCurrentCoords(nObj.id);
+                if (previewLine && tPt) {{
+                  const sPt = getCurrentCoords(dragStartNode);
+                  if (sPt) previewLine.setLatLngs([sPt, tPt]);
+                }}
+              }}
+            }});
+            m.on('mouseout', function() {{
+              if (hoveredTargetNode === nObj.id) hoveredTargetNode = null;
+            }});
+            m.on('mouseup', function(ev) {{
+              L.DomEvent.stopPropagation(ev);
+              if (isDrawingLine && dragStartNode) {{
+                const targetId = (nObj.id !== dragStartNode) ? nObj.id : hoveredTargetNode;
+                if (previewLine) {{ map.removeLayer(previewLine); previewLine = null; }}
+                if (targetId && targetId !== dragStartNode) {{
+                  finalizeDrawnPipe(dragStartNode, targetId, null);
+                }}
+                isDrawingLine = false;
+                dragStartNode = null;
+                hoveredTargetNode = null;
+              }}
+            }});
+          }}
+
           markersById[nObj.id] = m;
         }}
 
@@ -977,6 +1068,29 @@ def render_interactive_drag_map(
           map.fitBounds(overlayCfg.bounds, {{ padding: [25, 25] }});
         }}
 
+        map.on('mousemove', function(e) {{
+          if (isDrawingLine && dragStartNode && previewLine) {{
+            const sPt = getCurrentCoords(dragStartNode);
+            if (sPt) {{
+              const tgtPt = hoveredTargetNode ? (getCurrentCoords(hoveredTargetNode) || [e.latlng.lat, e.latlng.lng]) : [e.latlng.lat, e.latlng.lng];
+              previewLine.setLatLngs([sPt, tgtPt]);
+              const liveDist = haversineMeters(sPt[0], sPt[1], tgtPt[0], tgtPt[1]);
+              document.getElementById('statusText').innerText =
+                `Drawing ${{dragStartNode}} → ${{hoveredTargetNode || 'map'}} | Live Length: ${{liveDist}} m`;
+            }}
+          }}
+        }});
+
+        map.on('mouseup', function(e) {{
+          if (isDrawingLine && dragStartNode) {{
+            if (previewLine) {{ map.removeLayer(previewLine); previewLine = null; }}
+            finalizeDrawnPipe(dragStartNode, hoveredTargetNode, e.latlng);
+            isDrawingLine = false;
+            dragStartNode = null;
+            hoveredTargetNode = null;
+          }}
+        }});
+
         map.on('click', function(e) {{
           const lat = e.latlng.lat;
           const lon = e.latlng.lng;
@@ -988,24 +1102,7 @@ def render_interactive_drag_map(
             addedNodes.push(newNode);
             addDraggableMarker(newNode, true);
             document.getElementById('statusText').innerText = `Dropped ${{nid}} (${{kind}}) at (${{lat.toFixed(6)}}, ${{lon.toFixed(6)}})`;
-          }} else if (toolMode === 'Drag-Draw Pipe' && pipeStartNode) {{
-            const endNid = `MH-${{nodesData.length + addedNodes.length + 1}}`;
-            const newEnd = {{ id: endNid, kind: 'manhole', lat: lat, lon: lon, gl: 11.8, il: 9.9, depth: 1.9, pe: draftPe, adders: 0, color: '#34d399' }};
-            addedNodes.push(newEnd);
-            addDraggableMarker(newEnd, true);
-            const pid = `P-${{pipesData.length + addedPipes.length + 1}}`;
-            const uPt = getCurrentCoords(pipeStartNode);
-            const dist = uPt ? haversineMeters(uPt[0], uPt[1], lat, lon) : 35.0;
-            addedPipes.push({{ id: pid, from: pipeStartNode, to: endNid, mode: draftPipeKind, material: draftMat, dn_mm: draftDn, length_m: Math.max(dist, 5.0) }});
-            const poly = L.polyline([uPt, [lat, lon]], {{
-              color: draftPipeKind === 'force_main' ? '#38bdf8' : '#34d399',
-              weight: 4,
-              dashArray: draftPipeKind === 'force_main' ? '8, 6' : null
-            }}).addTo(map);
-            poly.bindPopup(`<b>${{pid}}</b> (${{pipeStartNode}} → ${{endNid}}) | DN${{draftDn}} ${{draftMat}} | ${{dist}} m`);
-            document.getElementById('statusText').innerText = `Dropped ${{endNid}} & drew ${{pid}} (${{dist}} m).`;
-            pipeStartNode = endNid;
-          }} else {{
+          }} else if (!isPipeDragMode) {{
             document.getElementById('statusText').innerText = `Lat: ${{lat.toFixed(6)}}, Lon: ${{lon.toFixed(6)}}`;
           }}
         }});
@@ -1056,10 +1153,84 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
+def serialize_model_json(mdl: NetworkModel) -> str:
+    payload = {
+        "config": vars(mdl.config),
+        "nodes": {nid: vars(n) for nid, n in mdl.nodes.items()},
+        "pipes": {pid: vars(p) for pid, p in mdl.pipes.items()},
+    }
+    return json.dumps(payload, indent=2)
+
+
+def deserialize_model_json(raw_json: str, current_mdl: NetworkModel) -> NetworkModel:
+    data = json.loads(raw_json)
+    cfg_dict = data.get("config", {})
+    cfg = ProjectConfig(
+        guideline_mode=cfg_dict.get("guideline_mode", current_mdl.config.guideline_mode),
+        stp_buffer_m=cfg_dict.get("stp_buffer_m", current_mdl.config.stp_buffer_m),
+        stp_kind=cfg_dict.get("stp_kind", current_mdl.config.stp_kind),
+        map_center_lat=float(cfg_dict.get("map_center_lat", current_mdl.config.map_center_lat)),
+        map_center_lon=float(cfg_dict.get("map_center_lon", current_mdl.config.map_center_lon)),
+        map_layer=cfg_dict.get("map_layer", current_mdl.config.map_layer),
+        forecast_horizon_yr=int(cfg_dict.get("forecast_horizon_yr", current_mdl.config.forecast_horizon_yr)),
+        development_pattern=cfg_dict.get("development_pattern", current_mdl.config.development_pattern),
+        annual_pe_growth_pct=float(cfg_dict.get("annual_pe_growth_pct", current_mdl.config.annual_pe_growth_pct)),
+        infill_pe_add=float(cfg_dict.get("infill_pe_add", current_mdl.config.infill_pe_add)),
+    )
+    nodes_out: dict[str, NodeData] = {}
+    for nid, nd in data.get("nodes", {}).items():
+        nodes_out[nid] = NodeData(
+            node_id=nd.get("node_id", nid),
+            kind=nd.get("kind", "manhole"),
+            x_m=float(nd.get("x_m", 0.0)),
+            y_m=float(nd.get("y_m", 0.0)),
+            lat=nd.get("lat"),
+            lon=nd.get("lon"),
+            gl_m=float(nd.get("gl_m", 12.0)),
+            il_out_m=float(nd.get("il_out_m", 10.2)),
+            local_pe=float(nd.get("local_pe", 0.0)),
+            premise_platform_min_gl_m=nd.get("premise_platform_min_gl_m"),
+            in_road_reserve=bool(nd.get("in_road_reserve", True)),
+            vehicular_access_ok=bool(nd.get("vehicular_access_ok", True)),
+            on_unstable_ground=bool(nd.get("on_unstable_ground", False)),
+            modern_cleaning_eq=bool(nd.get("modern_cleaning_eq", False)),
+            special_structural_cover=bool(nd.get("special_structural_cover", False)),
+            drop_manhole=bool(nd.get("drop_manhole", False)),
+            watertight_seal=bool(nd.get("watertight_seal", False)),
+            steps_ladder_adder=bool(nd.get("steps_ladder_adder", False)),
+            mh_custom_adder_rm=float(nd.get("mh_custom_adder_rm", 0.0)),
+        )
+    pipes_out: dict[str, PipeData] = {}
+    for pid, pd_item in data.get("pipes", {}).items():
+        pipes_out[pid] = PipeData(
+            pipe_id=pd_item.get("pipe_id", pid),
+            from_node=pd_item.get("from_node", ""),
+            to_node=pd_item.get("to_node", ""),
+            mode=pd_item.get("mode", "gravity"),
+            material=pd_item.get("material", "VC"),
+            dn_mm=int(pd_item.get("dn_mm", 225)),
+            length_m=float(pd_item.get("length_m", 40.0)),
+            il_up_m=pd_item.get("il_up_m"),
+            il_down_m=pd_item.get("il_down_m"),
+            has_fittings=bool(pd_item.get("has_fittings", False)),
+            aggressive_soil_or_waste=bool(pd_item.get("aggressive_soil_or_waste", False)),
+            k_losses=float(pd_item.get("k_losses", 1.5)),
+            static_head_m=float(pd_item.get("static_head_m", 0.0)),
+            haunching_concrete=bool(pd_item.get("haunching_concrete", False)),
+            shoring_dewatering=bool(pd_item.get("shoring_dewatering", False)),
+            pipe_custom_adder_per_m=float(pd_item.get("pipe_custom_adder_per_m", 0.0)),
+        )
+    return NetworkModel(config=cfg, nodes=nodes_out, pipes=pipes_out)
+
+
+# Persistent session state across all interactions & widget reruns
 if "model" not in st.session_state:
     st.session_state.model = build_blank_model(center_lat=5.2831, center_lon=115.2308)
 if "rates" not in st.session_state:
     st.session_state.rates = json.loads(json.dumps(DEFAULT_RATES_STATE))
+if "saved_snapshots" not in st.session_state:
+    st.session_state.saved_snapshots = {}
 if "overlay_bytes" not in st.session_state:
     st.session_state.overlay_bytes = None
 if "overlay_span_m" not in st.session_state:
@@ -1070,11 +1241,19 @@ if "overlay_offset_x" not in st.session_state:
     st.session_state.overlay_offset_x = 0.0
 if "overlay_offset_y" not in st.session_state:
     st.session_state.overlay_offset_y = 0.0
+if "drawn_pipes_buffer" not in st.session_state:
+    st.session_state.drawn_pipes_buffer = []
+if "drag_pipe_counter" not in st.session_state:
+    st.session_state.drag_pipe_counter = 1
+if "node_seq" not in st.session_state:
+    st.session_state.node_seq = 1
+if "pipe_seq" not in st.session_state:
+    st.session_state.pipe_seq = 1
 
 model: NetworkModel = st.session_state.model
 rates: dict[str, Any] = st.session_state.rates
 
-h1, h2, h3, h4 = st.columns([2.7, 1.1, 1.0, 0.7])
+h1, h2, h3, h4, h5 = st.columns([2.3, 1.0, 0.95, 0.85, 0.75])
 with h1:
     st.markdown("### SEWERLINE DESIGN STUDIO — GOOGLE MAPS, MSIG VOL. 1 & 3, FORECAST, LONG-SECTION & ML")
 with h2:
@@ -1092,8 +1271,37 @@ with h3:
         label_visibility="collapsed",
     )
 with h4:
-    if st.button("Reset Blank", use_container_width=True):
+    st.download_button(
+        "Save JSON",
+        data=serialize_model_json(model),
+        file_name="sewer_network_layout.json",
+        mime="application/json",
+        use_container_width=True,
+    )
+    up_json = st.file_uploader("Load JSON", type=["json"], label_visibility="collapsed", key="json_layout_uploader")
+    if up_json is not None:
+        json_sig = f"{up_json.name}_{up_json.size}"
+        if st.session_state.get("last_loaded_json_sig") != json_sig:
+            st.session_state.model = deserialize_model_json(up_json.getvalue().decode("utf-8"), model)
+            st.session_state.last_loaded_json_sig = json_sig
+            st.rerun()
+with h5:
+    if st.button("New Blank", use_container_width=True):
         st.session_state.model = build_blank_model(model.config.map_center_lat, model.config.map_center_lon)
+        st.session_state.node_seq = 1
+        st.session_state.pipe_seq = 1
+        st.rerun()
+
+# Quick Checkpoint Save / Restore bar so placed MH, IC & pipes are preserved in session
+snap_c1, snap_c2, snap_c3 = st.columns([1.4, 0.9, 1.4])
+snap_name = snap_c1.text_input("Checkpoint Label", value="Site Layout v1", label_visibility="collapsed")
+if snap_c2.button("Save Checkpoint", use_container_width=True):
+    st.session_state.saved_snapshots[snap_name.strip() or "Default"] = serialize_model_json(model)
+    st.toast(f"Saved checkpoint '{snap_name}' ({len(model.nodes)} nodes, {len(model.pipes)} pipes).")
+if st.session_state.saved_snapshots:
+    chosen_snap = snap_c3.selectbox("Restore Saved Checkpoint", list(st.session_state.saved_snapshots.keys()), label_visibility="collapsed")
+    if st.button("Load Selected Checkpoint"):
+        st.session_state.model = deserialize_model_json(st.session_state.saved_snapshots[chosen_snap], model)
         st.rerun()
 
 tool_mode = st.radio(
@@ -1195,7 +1403,7 @@ with left_col:
         draft_pe=draft_pe,
     )
 
-    # Add / Remove / Edit Nodes & Pipes (Manhole, Inspection Chamber, Pipe)
+    # Add / Remove / Edit Nodes & Pipes — always appends/updates without resetting existing system
     with st.expander("Add / Remove / Edit Manhole, Inspection Chamber & Pipe (GL, IL, Depth & Adders)", expanded=True):
         if st.button("Sync Pipe Lengths from Node Offsets"):
             sync_pipe_lengths_from_nodes(model)
@@ -1205,28 +1413,45 @@ with left_col:
 
         with mgr_tab1:
             a_col1, a_col2, a_col3, a_col4, a_col5 = st.columns([1.3, 1.3, 1.0, 1.0, 1.0])
-            new_nid = a_col1.text_input("New Node ID", value=f"MH-{len(model.nodes) + 1}")
-            new_nkind = a_col2.selectbox("Type", ["manhole", "inspection_chamber", "pump_station", "stp", "outfall"], index=0)
-            new_gl = a_col3.number_input("GL (m)", value=12.0, step=0.1)
-            new_il = a_col4.number_input("IL (m)", value=10.2, step=0.1)
-            new_pe = a_col5.number_input("Local PE", value=250.0, min_value=0.0, step=25.0)
+            new_nkind = a_col2.selectbox("Type", ["manhole", "inspection_chamber", "pump_station", "stp", "outfall"], index=0, key="add_node_type")
+            prefix = "IC" if new_nkind == "inspection_chamber" else ("SPS" if new_nkind == "pump_station" else ("STP" if new_nkind == "stp" else "MH"))
+            suggested_id = f"{prefix}-{st.session_state.node_seq}"
+            new_nid = a_col1.text_input("New Node ID", value=suggested_id, key=f"nid_input_{prefix}_{st.session_state.node_seq}")
+            new_gl = a_col3.number_input("GL (m)", value=12.0, step=0.1, key="add_node_gl")
+            new_il = a_col4.number_input("IL (m)", value=10.2, step=0.1, key="add_node_il")
+            new_pe = a_col5.number_input("Local PE", value=250.0, min_value=0.0, step=25.0, key="add_node_pe")
+
             b_add, b_del = st.columns([1.0, 1.0])
-            if b_add.button("Add Node to Map", type="primary", use_container_width=True):
+            if b_add.button("Add Node to Existing System", type="primary", use_container_width=True):
+                final_nid = new_nid.strip() or suggested_id
+                if final_nid in model.nodes:
+                    final_nid = f"{prefix}-{st.session_state.node_seq + len(model.nodes)}"
                 offset_x = 30.0 * len(model.nodes)
                 lat, lon = xy_to_latlon(offset_x, 0.0, model.config.map_center_lat, model.config.map_center_lon)
-                model.nodes[new_nid] = NodeData(
-                    node_id=new_nid, kind=new_nkind, x_m=offset_x, y_m=0.0, lat=lat, lon=lon,
-                    gl_m=new_gl, il_out_m=new_il, local_pe=new_pe,
+                model.nodes[final_nid] = NodeData(
+                    node_id=final_nid,
+                    kind=new_nkind,
+                    x_m=offset_x,
+                    y_m=0.0,
+                    lat=lat,
+                    lon=lon,
+                    gl_m=new_gl,
+                    il_out_m=new_il,
+                    local_pe=new_pe,
                 )
+                st.session_state.node_seq += 1
                 st.rerun()
 
             if model.nodes:
-                sel_nid = st.selectbox("Select Node to Edit / Remove", list(model.nodes.keys()), key="sel_node_mgr")
+                sel_nid = st.selectbox("Select Existing Node to Edit / Remove", list(model.nodes.keys()), key="sel_node_mgr")
                 nd = model.nodes[sel_nid]
                 e1, e2, e3, e4 = st.columns(4)
-                nd.kind = e1.selectbox("Node Kind", ["manhole", "inspection_chamber", "pump_station", "stp", "outfall"],
-                                       index=["manhole", "inspection_chamber", "pump_station", "stp", "outfall"].index(nd.kind),
-                                       key=f"nk_{sel_nid}")
+                nd.kind = e1.selectbox(
+                    "Node Kind",
+                    ["manhole", "inspection_chamber", "pump_station", "stp", "outfall"],
+                    index=["manhole", "inspection_chamber", "pump_station", "stp", "outfall"].index(nd.kind),
+                    key=f"nk_{sel_nid}",
+                )
                 nd.gl_m = e2.number_input("Ground Level GL (m)", value=float(nd.gl_m), step=0.1, key=f"ngl_{sel_nid}")
                 nd.il_out_m = e3.number_input("Invert Level IL (m)", value=float(nd.il_out_m), step=0.1, key=f"nil_{sel_nid}")
                 calc_depth = max(nd.gl_m - nd.il_out_m, 0.0)
@@ -1238,35 +1463,54 @@ with left_col:
                     st.rerun()
 
         with mgr_tab2:
+            st.markdown(
+                "**Drag-Draw Pipe Line (MH → MH / IC):** Pilih mod **Drag-Draw Pipe** di atas, tekan & *drag* dari pin MH/IC asal ke pin sasaran pada peta untuk melukis garisan paip secara langsung. Semua paip & nod sedia ada kekal tersimpan."
+            )
             node_keys = list(model.nodes.keys())
             if len(node_keys) >= 2:
                 p_col1, p_col2, p_col3, p_col4, p_col5 = st.columns(5)
-                new_pid = p_col1.text_input("New Pipe ID", value=f"P-{len(model.pipes) + 1}")
+                suggested_pid = f"P-{st.session_state.pipe_seq}"
+                new_pid = p_col1.text_input("New Pipe ID", value=suggested_pid, key=f"pid_input_{st.session_state.pipe_seq}")
                 u_id = p_col2.selectbox("From Node", node_keys, index=0, key="p_from_new")
                 d_id = p_col3.selectbox("To Node", node_keys, index=min(1, len(node_keys) - 1), key="p_to_new")
                 p_mat = p_col4.selectbox("Material", ["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"], index=0, key="p_mat_new")
                 p_dn = int(p_col5.selectbox("Size DN (mm)", STANDARD_DN_SERIES, index=2, key="p_dn_new"))
-                if st.button("Connect Pipe Between Nodes", type="primary"):
+                if st.button("Add / Connect Pipe to Existing System", type="primary"):
+                    final_pid = new_pid.strip() or suggested_pid
+                    if final_pid in model.pipes:
+                        final_pid = f"P-{st.session_state.pipe_seq + len(model.pipes)}"
                     u_n, d_n = model.nodes[u_id], model.nodes[d_id]
                     dist = max(round(math.hypot(d_n.x_m - u_n.x_m, d_n.y_m - u_n.y_m), 1), 10.0)
-                    model.pipes[new_pid] = PipeData(
-                        pipe_id=new_pid, from_node=u_id, to_node=d_id,
+                    model.pipes[final_pid] = PipeData(
+                        pipe_id=final_pid,
+                        from_node=u_id,
+                        to_node=d_id,
                         mode="force_main" if u_n.kind == "pump_station" else "gravity",
-                        material=p_mat, dn_mm=p_dn, length_m=dist,
-                        il_up_m=u_n.il_out_m, il_down_m=d_n.il_out_m,
+                        material=p_mat,
+                        dn_mm=p_dn,
+                        length_m=dist,
+                        il_up_m=u_n.il_out_m,
+                        il_down_m=d_n.il_out_m,
                     )
+                    st.session_state.pipe_seq += 1
                     st.rerun()
 
             if model.pipes:
-                sel_pid = st.selectbox("Select Pipe to Edit / Remove", list(model.pipes.keys()), key="sel_pipe_mgr")
+                sel_pid = st.selectbox("Select Existing Pipe to Edit / Remove", list(model.pipes.keys()), key="sel_pipe_mgr")
                 pp = model.pipes[sel_pid]
                 pe1, pe2, pe3, pe4 = st.columns(4)
-                pp.material = pe1.selectbox("Pipe Material", ["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"],
-                                            index=["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"].index(pp.material),
-                                            key=f"pm_{sel_pid}")
-                pp.dn_mm = int(pe2.selectbox("Diameter DN (mm)", STANDARD_DN_SERIES,
-                                             index=STANDARD_DN_SERIES.index(pp.dn_mm) if pp.dn_mm in STANDARD_DN_SERIES else 2,
-                                             key=f"pdn_{sel_pid}"))
+                pp.material = pe1.selectbox(
+                    "Pipe Material",
+                    ["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"],
+                    index=["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"].index(pp.material),
+                    key=f"pm_{sel_pid}",
+                )
+                pp.dn_mm = int(pe2.selectbox(
+                    "Diameter DN (mm)",
+                    STANDARD_DN_SERIES,
+                    index=STANDARD_DN_SERIES.index(pp.dn_mm) if pp.dn_mm in STANDARD_DN_SERIES else 2,
+                    key=f"pdn_{sel_pid}",
+                ))
                 pp.length_m = pe3.number_input("Length (m)", value=float(pp.length_m), min_value=1.0, step=1.0, key=f"plen_{sel_pid}")
                 if pe4.button(f"Delete Pipe ({sel_pid})", use_container_width=True):
                     del model.pipes[sel_pid]
@@ -1276,7 +1520,7 @@ with left_col:
                 pp.il_up_m = pe5.number_input("IL Upstream (m)", value=float(pp.il_up_m if pp.il_up_m is not None else 10.2), step=0.1, key=f"pilu_{sel_pid}")
                 pp.il_down_m = pe6.number_input("IL Downstream (m)", value=float(pp.il_down_m if pp.il_down_m is not None else 9.8), step=0.1, key=f"pild_{sel_pid}")
             else:
-                st.info("Place at least 2 nodes to connect a pipe.")
+                st.info("Place at least 2 nodes (MH or Inspection Chamber) to connect a pipe.")
 
         with mgr_tab3:
             ad_mh, ad_p = st.columns(2)
