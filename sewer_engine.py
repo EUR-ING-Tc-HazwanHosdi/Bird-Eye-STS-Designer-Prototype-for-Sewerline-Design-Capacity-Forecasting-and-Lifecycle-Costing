@@ -1389,23 +1389,30 @@ with h5:
         st.session_state.pipe_seq = 1
         st.rerun()
 
-# Compact single-row Checkpoint Save / Restore bar
+# Compact single-row Checkpoint Save / Restore / Delete bar
 if st.session_state.saved_snapshots:
-    snap_c1, snap_c2, snap_c3, snap_c4 = st.columns([1.3, 0.9, 1.2, 0.9])
+    snap_c1, snap_c2, snap_c3, snap_c4, snap_c5 = st.columns([1.25, 0.85, 1.25, 0.85, 0.95])
     snap_name = snap_c1.text_input("Checkpoint Label", value="Site Layout v1", label_visibility="collapsed")
     if snap_c2.button("Save Checkpoint", use_container_width=True):
-        st.session_state.saved_snapshots[snap_name.strip() or "Default"] = serialize_model_json(model)
-        st.toast(f"Saved checkpoint '{snap_name}' ({len(model.nodes)} nodes, {len(model.pipes)} pipes).")
-    chosen_snap = snap_c3.selectbox("Restore Saved Checkpoint", list(st.session_state.saved_snapshots.keys()), label_visibility="collapsed")
+        clean_name = snap_name.strip() or "Default"
+        st.session_state.saved_snapshots[clean_name] = serialize_model_json(model)
+        st.toast(f"Saved checkpoint '{clean_name}' ({len(model.nodes)} nodes, {len(model.pipes)} pipes).")
+    snap_names = list(st.session_state.saved_snapshots.keys())
+    chosen_snap = snap_c3.selectbox("Restore Saved Checkpoint", snap_names, label_visibility="collapsed")
     if snap_c4.button("Load Checkpoint", use_container_width=True):
         st.session_state.model = deserialize_model_json(st.session_state.saved_snapshots[chosen_snap], model)
+        st.rerun()
+    if snap_c5.button("Delete Layout", use_container_width=True):
+        del st.session_state.saved_snapshots[chosen_snap]
+        st.toast(f"Removed unused layout '{chosen_snap}'.")
         st.rerun()
 else:
     snap_c1, snap_c2, _ = st.columns([1.5, 1.0, 2.5])
     snap_name = snap_c1.text_input("Checkpoint Label", value="Site Layout v1", label_visibility="collapsed")
     if snap_c2.button("Save Checkpoint", use_container_width=True):
-        st.session_state.saved_snapshots[snap_name.strip() or "Default"] = serialize_model_json(model)
-        st.toast(f"Saved checkpoint '{snap_name}' ({len(model.nodes)} nodes, {len(model.pipes)} pipes).")
+        clean_name = snap_name.strip() or "Default"
+        st.session_state.saved_snapshots[clean_name] = serialize_model_json(model)
+        st.toast(f"Saved checkpoint '{clean_name}' ({len(model.nodes)} nodes, {len(model.pipes)} pipes).")
 
 tool_mode = st.radio(
     "Interactive Mode",
