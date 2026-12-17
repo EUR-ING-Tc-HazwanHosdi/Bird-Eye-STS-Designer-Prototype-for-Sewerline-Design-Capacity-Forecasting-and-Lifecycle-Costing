@@ -646,7 +646,8 @@ def render_map(
         overlay_pil.save(buf, format="PNG")
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         s_lat, w_lon, n_lat, e_lon = overlay_bounds
-        overlay_js = f'{{url: "data:image/png;base64,{b64}", bounds: [[{s_lat}, {w_lon}], [{n_lat}, {e_lon}]], opacity: {overlay_opacity}}}'
+        img_w, img_h = overlay_pil.size
+        overlay_js = f'{{url: "data:image/png;base64,{b64}", bounds: [[{s_lat}, {w_lon}], [{n_lat}, {e_lon}]], opacity: {overlay_opacity}, imgW: {img_w}, imgH: {img_h}}}'
 
     html = f"""
     <!DOCTYPE html>
@@ -680,14 +681,111 @@ def render_map(
         const draftPe = {float(draft_pe)};
         const isDraw = (toolMode === 'Drag-Draw Pipe');
 
-        const map = L.map('map', {{ dragging: !isDraw }}).setView([{c_lat}, {c_lon}], 17);
-        L.tileLayer('{tile_url}', {{ maxZoom: 21, attribution: 'Google Maps' }}).addTo(map);
+        const viewStorageKey = 'sewer_map_view_' + btoa(unescape(encodeURIComponent('{c_lat:.6f}_{c_lon:.6f}')));
+        const draftStorageKey = 'sewer_map_drafts_' + btoa(unescape(encodeURIComponent('{c_lat:.6f}_{c_lon:.6f}')));
+
+        function loadSavedView() {{
+          try {{
+            const raw = localStorage.getItem(viewStorageKey);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (typeof parsed.lat === 'number' && typeof parsed.lng === 'number' && typeof parsed.zoom === 'number') {{
+              return parsed;
+            }}
+          }} catch (e) {{}}
+          return null;
+        }}
+
+        function saveCurrentView() {{
+          try {{
+            const center = map.getCenter();
+            localStorage.setItem(viewStorageKey, JSON.stringify({{
+              lat: center.lat,
+              lng: center.lng,
+              zoom: map.getZoom(),
+              userMoved: true
+            }}));
+          }} catch (e) {{}}
+        }}
+
+        function loadSavedDrafts() {{
+          try {{
+            const raw = localStorage.getItem(draftStorageKey);
+            if (!raw) return {{ addedNodes: [], addedPipes: [], moved: {{}} }};
+            const parsed = JSON.parse(raw);
+            return {{
+              addedNodes: Array.isArray(parsed.addedNodes) ? parsed.addedNodes : [],
+              addedPipes: Array.isArray(parsed.addedPipes) ? parsed.addedPipes : [],
+              moved: parsed.moved && typeof parsed.moved === 'object' ? parsed.moved : {{}}
+            }};
+          }} catch (e) {{}}
+          return {{ addedNodes: [], addedPipes: [], moved: {{}} }};
+        }}
+
+        function saveDrafts() {{
+          try {{
+            localStorage.setItem(draftStorageKey, JSON.stringify({{ addedNodes, addedPipes, moved }}));
+          }} catch (e) {{}}
+        }}
+
+        const savedView = loadSavedView();
+        const initLat = savedView ? savedView.lat : {c_lat};
+        const initLng = savedView ? savedView.lng : {c_lon};
+        const initZoom = savedView ? savedView.zoom : 17;
+
         const overlayCfg = {overlay_js};
-        if (overlayCfg) L.imageOverlay(overlayCfg.url, overlayCfg.bounds, {{ opacity: overlayCfg.opacity, interactive: false }}).addTo(map);
+        const isPlanMode = !!overlayCfg;
+        const map = isPlanMode
+          ? L.map('map', {{ crs: L.CRS.Simple, dragging: !isDraw, minZoom: -2, maxZoom: 4 }})
+          : L.map('map', {{ dragging: !isDraw }});
+
+        function latLonToPlan(lat, lng) {{
+          if (!overlayCfg) return [lat, lng];
+          const [sLat, wLon] = overlayCfg.bounds[0];
+          const [nLat, eLon] = overlayCfg.bounds[1];
+          const pxW = overlayCfg.imgW || 1000;
+          const pxH = overlayCfg.imgH || 700;
+          const u = (lng - wLon) / Math.max(eLon - wLon, 1e-12);
+          const v = (lat - sLat) / Math.max(nLat - sLat, 1e-12);
+          return [v * pxH, u * pxW];
+        }}
+
+        function planToLatLon(yPx, xPx) {{
+          if (!overlayCfg) return [yPx, xPx];
+          const [sLat, wLon] = overlayCfg.bounds[0];
+          const [nLat, eLon] = overlayCfg.bounds[1];
+          const pxW = overlayCfg.imgW || 1000;
+          const pxH = overlayCfg.imgH || 700;
+          const u = xPx / Math.max(pxW, 1);
+          const v = yPx / Math.max(pxH, 1);
+          return [sLat + v * (nLat - sLat), wLon + u * (eLon - wLon)];
+        }}
+
+        function toMapPt(lat, lng) {{
+          return isPlanMode ? latLonToPlan(lat, lng) : [lat, lng];
+        }}
+
+        function fromMapPt(latlng) {{
+          return isPlanMode ? planToLatLon(latlng.lat, latlng.lng) : [latlng.lat, latlng.lng];
+        }}
+
+        if (isPlanMode) {{
+          const pxW = overlayCfg.imgW || 1000;
+          const pxH = overlayCfg.imgH || 700;
+          const planBounds = [[0, 0], [pxH, pxW]];
+          L.imageOverlay(overlayCfg.url, planBounds, {{ opacity: 1.0, interactive: false }}).addTo(map);
+          map.fitBounds(planBounds, {{ padding: [16, 16] }});
+        }} else {{
+          L.tileLayer('{tile_url}', {{ maxZoom: 21, attribution: isPlanMode ? 'Uploaded Layout Plan' : 'Google Maps' }}).addTo(map);
+          map.setView([initLat, initLng], initZoom);
+        }}
 
         let nodes = {json.dumps(nodes_payload)};
         let pipes = {json.dumps(pipes_payload)};
-        let addedNodes = [], addedPipes = [], moved = {{}};
+        const restoredDrafts = loadSavedDrafts();
+        let addedNodes = restoredDrafts.addedNodes;
+        let addedPipes = restoredDrafts.addedPipes;
+        let moved = restoredDrafts.moved;
         let drawing = false, startId = null, preview = null, hoverId = null;
 
         function distM(a, b, c, d) {{
@@ -695,23 +793,45 @@ def render_map(
           const x=Math.sin(dp/2)**2 + Math.cos(p1)*Math.cos(p2)*Math.sin(dl/2)**2;
           return Math.round(R*2*Math.atan2(Math.sqrt(x), Math.sqrt(1-x))*10)/10;
         }}
-        function getPt(id) {{
+        function getLatLon(id) {{
           if (moved[id]) return moved[id];
           const n = nodes.find(x=>x.id===id) || addedNodes.find(x=>x.id===id);
           return n ? [n.lat, n.lon] : null;
         }}
+        function getPt(id) {{
+          const ll = getLatLon(id);
+          return ll ? toMapPt(ll[0], ll[1]) : null;
+        }}
+        function segLenM(aLL, bLL) {{
+          if (isPlanMode && overlayCfg) {{
+            const aP = latLonToPlan(aLL[0], aLL[1]);
+            const bP = latLonToPlan(bLL[0], bLL[1]);
+            const mPerPxX = overlayCfg.imgW ? ({float(st.session_state.overlay_span_m)} / overlayCfg.imgW) : 0.25;
+            const mPerPxY = overlayCfg.imgH ? (({float(st.session_state.overlay_span_m)} * (overlayCfg.imgH / Math.max(overlayCfg.imgW, 1))) / overlayCfg.imgH) : 0.25;
+            return Math.round(Math.hypot((bP[1] - aP[1]) * mPerPxX, (bP[0] - aP[0]) * mPerPxY) * 10) / 10;
+          }}
+          return distM(aLL[0], aLL[1], bLL[0], bLL[1]);
+        }}
         function copyJson() {{
-          const s = JSON.stringify({{ added_nodes: addedNodes, added_pipes: addedPipes }});
+          const s = JSON.stringify({{ added_nodes: addedNodes, added_pipes: addedPipes, moved_nodes: moved }});
           if (navigator.clipboard) navigator.clipboard.writeText(s).catch(()=>{{}});
           prompt('Copy drawn JSON and paste into "Import Drawn Pipes from Map":', s);
         }}
         function addPin(n) {{
+          const startLL = moved[n.id] ? moved[n.id] : [n.lat, n.lon];
+          const startPos = toMapPt(startLL[0], startLL[1]);
           const icon = L.divIcon({{ className:'', html:`<div class="pin ${{isDraw?'draw':''}}" style="background:${{n.color||'#34d399'}}"></div>`, iconSize:[15,15], iconAnchor:[7.5,7.5] }});
-          const m = L.marker([n.lat, n.lon], {{ icon, draggable: !isDraw }}).addTo(map);
+          const m = L.marker(startPos, {{ icon, draggable: !isDraw }}).addTo(map);
           m.bindTooltip(n.id, {{ permanent:true, direction:'top', className:'lbl', offset:[0,-8] }});
           m.bindPopup(`<b>${{n.id}}</b> (${{n.kind}})<br>GL: +${{n.gl}}m | IL: +${{n.il}}m | Depth: ${{n.depth}}m<br>PE: ${{n.pe}}`);
           if (!isDraw) {{
-            m.on('dragend', e => {{ const p=e.target.getLatLng(); moved[n.id]=[p.lat,p.lng]; document.getElementById('status').innerText=`Moved ${{n.id}}`; }});
+            m.on('dragend', e => {{
+              const p = e.target.getLatLng();
+              const ll = fromMapPt(p);
+              moved[n.id] = [ll[0], ll[1]];
+              saveDrafts();
+              document.getElementById('status').innerText=`Moved ${{n.id}}`;
+            }});
           }} else {{
             m.on('mousedown', e => {{ L.DomEvent.stopPropagation(e); drawing=true; startId=n.id; const s=getPt(n.id); preview=L.polyline([s,s],{{color:'#38bdf8',weight:4,dashArray:'6,6'}}).addTo(map); }});
             m.on('mouseover', () => {{ if (drawing && n.id!==startId) hoverId=n.id; }});
@@ -726,47 +846,67 @@ def render_map(
             }});
           }}
         }}
-        function finishPipe(uId, vId, endLL) {{
+        function finishPipe(uId, vId, endMapPt) {{
           let tid = vId;
-          if (!tid && endLL) {{
+          if (!tid && endMapPt) {{
+            const endLL = fromMapPt(endMapPt);
             tid = `MH-${{nodes.length+addedNodes.length+1}}`;
-            const nn = {{ id:tid, kind:'manhole', lat:endLL.lat, lon:endLL.lng, gl:11.8, il:9.9, depth:1.9, pe:draftPe, color:'#34d399' }};
+            const nn = {{ id:tid, kind:'manhole', lat:endLL[0], lon:endLL[1], gl:11.8, il:9.9, depth:1.9, pe:draftPe, color:'#34d399' }};
             addedNodes.push(nn); addPin(nn);
           }}
+          const uLL=getLatLon(uId), vLL=getLatLon(tid);
           const u=getPt(uId), v=getPt(tid);
-          if (!u || !v || uId===tid) return;
+          if (!uLL || !vLL || !u || !v || uId===tid) return;
           const pid = `P-${{pipes.length+addedPipes.length+1}}`;
-          const len = Math.max(distM(u[0],u[1],v[0],v[1]), 5.0);
+          const len = Math.max(segLenM(uLL, vLL), 5.0);
           addedPipes.push({{ id:pid, from_node:uId, to_node:tid, mode:draftKind==='force_main'?'force_main':'gravity', material:draftMat, dn_mm:draftDn, length_m:len }});
+          saveDrafts();
           L.polyline([u,v],{{ color:draftKind==='force_main'?'#38bdf8':'#34d399', weight:4, dashArray:draftKind==='force_main'?'8,6':null }}).addTo(map);
           document.getElementById('copyBtn').innerText = `Copy Drawn (${{addedPipes.length}})`;
           document.getElementById('status').innerText = `Drawn ${{pid}}: ${{uId}} → ${{tid}} (${{len}} m)`;
         }}
 
         pipes.forEach(p => {{
-          L.polyline([[p.ulat,p.ulon],[p.dlat,p.dlon]],{{ color:p.color, weight:4, dashArray:p.mode==='force_main'?'8,6':null }}).addTo(map)
+          const uLL = moved[p.from] || [p.ulat, p.ulon];
+          const dLL = moved[p.to] || [p.dlat, p.dlon];
+          L.polyline([toMapPt(uLL[0], uLL[1]), toMapPt(dLL[0], dLL[1])],{{ color:p.color, weight:4, dashArray:p.mode==='force_main'?'8,6':null }}).addTo(map)
             .bindPopup(`<b>${{p.id}}</b> (${{p.from}} → ${{p.to}})<br>${{p.desc}} | ${{p.len}}m | v=${{p.vel}} m/s | RM ${{p.cost.toLocaleString()}}`);
         }});
+        addedPipes.forEach(ap => {{
+          const uPt = getPt(ap.from_node), dPt = getPt(ap.to_node);
+          if (uPt && dPt) {{
+            L.polyline([uPt, dPt], {{ color:ap.mode==='force_main'?'#38bdf8':'#34d399', weight:4, dashArray:ap.mode==='force_main'?'8,6':null }}).addTo(map);
+          }}
+        }});
         nodes.forEach(addPin);
-        if (nodes.length>0) {{
-          const pts = nodes.map(n=>[n.lat,n.lon]);
-          map.fitBounds(overlayCfg ? pts.concat([overlayCfg.bounds[0],overlayCfg.bounds[1]]) : pts, {{ padding:[28,28] }});
-        }} else if (overlayCfg) {{
-          map.fitBounds(overlayCfg.bounds, {{ padding:[24,24] }});
+        addedNodes.forEach(addPin);
+        document.getElementById('copyBtn').innerText = `Copy Drawn (${{addedPipes.length}})`;
+
+        if (!isPlanMode && (!savedView || !savedView.userMoved)) {{
+          if (nodes.length>0) {{
+            const pts = nodes.map(n=>[n.lat,n.lon]);
+            map.fitBounds(pts, {{ padding:[28,28] }});
+          }}
+        }}
+
+        if (!isPlanMode) {{
+          map.on('moveend zoomend', saveCurrentView);
         }}
 
         map.on('mousemove', e => {{
           if (drawing && preview && startId) {{
             const s=getPt(startId), t=hoverId?getPt(hoverId):[e.latlng.lat,e.latlng.lng];
             preview.setLatLngs([s,t]);
-            document.getElementById('status').innerText = `${{startId}} → ${{hoverId||'map'}} (${{distM(s[0],s[1],t[0],t[1])}} m)`;
+            const sLL=getLatLon(startId), tLL=hoverId?getLatLon(hoverId):fromMapPt(e.latlng);
+            document.getElementById('status').innerText = `${{startId}} → ${{hoverId||'plan'}} (${{segLenM(sLL, tLL)}} m)`;
           }}
         }});
         map.on('mousedown', e => {{
           if (isDraw && !drawing) {{
+            const ll = fromMapPt(e.latlng);
             const uid=`MH-${{nodes.length+addedNodes.length+1}}`;
-            const nn={{ id:uid, kind:'manhole', lat:e.latlng.lat, lon:e.latlng.lng, gl:12.0, il:10.2, depth:1.8, pe:draftPe, color:'#34d399' }};
-            addedNodes.push(nn); addPin(nn);
+            const nn={{ id:uid, kind:'manhole', lat:ll[0], lon:ll[1], gl:12.0, il:10.2, depth:1.8, pe:draftPe, color:'#34d399' }};
+            addedNodes.push(nn); addPin(nn); saveDrafts();
             drawing=true; startId=uid;
             preview=L.polyline([[e.latlng.lat,e.latlng.lng],[e.latlng.lat,e.latlng.lng]],{{color:'#38bdf8',weight:4,dashArray:'6,6'}}).addTo(map);
           }}
@@ -780,10 +920,11 @@ def render_map(
         }});
         map.on('click', e => {{
           if (toolMode === 'Drop Node on Click') {{
+            const ll = fromMapPt(e.latlng);
             const nid=`MH-${{nodes.length+addedNodes.length+1}}`;
             const kind=['manhole','inspection_chamber','pump_station','stp'].includes(draftKind)?draftKind:'manhole';
-            const nn={{ id:nid, kind, lat:e.latlng.lat, lon:e.latlng.lng, gl:12.0, il:10.2, depth:1.8, pe:draftPe, color:kind==='stp'?'#a78bfa':(kind==='pump_station'?'#38bdf8':'#34d399') }};
-            addedNodes.push(nn); addPin(nn);
+            const nn={{ id:nid, kind, lat:ll[0], lon:ll[1], gl:12.0, il:10.2, depth:1.8, pe:draftPe, color:kind==='stp'?'#a78bfa':(kind==='pump_station'?'#38bdf8':'#34d399') }};
+            addedNodes.push(nn); addPin(nn); saveDrafts();
             document.getElementById('status').innerText = `Dropped ${{nid}} (${{kind}})`;
           }}
         }});
@@ -946,7 +1087,7 @@ tab_map, tab_edit, tab_msig, tab_cost, tab_ml = st.tabs([
 with tab_map:
     tool_mode = st.radio(
         "Map Tool",
-        ["Drag Pins & Inspect", "Drop Node on Click", "Drag-Draw Pipe", "Overlay Drawing", "Map Location"],
+        ["Drag Pins & Inspect", "Drop Node on Click", "Drag-Draw Pipe", "Layout Drawing", "Map Location"],
         horizontal=True,
         key="tool_mode_radio",
         label_visibility="collapsed",
@@ -964,8 +1105,8 @@ with tab_map:
         if c3.button("Center Map", type="primary", use_container_width=True):
             model.config.map_center_lat, model.config.map_center_lon = lat_in, lon_in
             st.rerun()
-    elif tool_mode == "Overlay Drawing":
-        up = st.file_uploader("Upload Sewerage Layout Drawing (PNG/JPG)", type=["png", "jpg", "jpeg"])
+    elif tool_mode == "Layout Drawing":
+        up = st.file_uploader("Upload Sewerage Layout Drawing (Replaces Google Map)", type=["png", "jpg", "jpeg"])
         if up is not None:
             st.session_state.overlay_bytes = up.getvalue()
         o1, o2, o3, o4 = st.columns(4)
@@ -973,7 +1114,7 @@ with tab_map:
         st.session_state.overlay_opacity = o2.slider("Opacity", 0.1, 1.0, float(st.session_state.overlay_opacity), 0.05)
         st.session_state.overlay_offset_x = o3.number_input("Shift E/W (m)", value=float(st.session_state.overlay_offset_x), step=5.0)
         st.session_state.overlay_offset_y = o4.number_input("Shift N/S (m)", value=float(st.session_state.overlay_offset_y), step=5.0)
-        if st.session_state.overlay_bytes and st.button("Clear Overlay"):
+        if st.session_state.overlay_bytes and st.button("Remove Drawing (Return to Google Map)"):
             st.session_state.overlay_bytes = None
             st.rerun()
 
@@ -995,6 +1136,14 @@ with tab_map:
         if st.button("Commit to Model"):
             try:
                 parsed = json.loads(raw_drawn)
+                for nid_m, coords in parsed.get("moved_nodes", {}).items():
+                    if nid_m in model.nodes and isinstance(coords, list) and len(coords) == 2:
+                        n_lat, n_lon = float(coords[0]), float(coords[1])
+                        xm, ym = latlon_to_xy(n_lat, n_lon, model.config.map_center_lat, model.config.map_center_lon)
+                        model.nodes[nid_m].lat = n_lat
+                        model.nodes[nid_m].lon = n_lon
+                        model.nodes[nid_m].x_m = xm
+                        model.nodes[nid_m].y_m = ym
                 for an in parsed.get("added_nodes", []):
                     if an["id"] not in model.nodes:
                         xm, ym = latlon_to_xy(float(an["lat"]), float(an["lon"]), model.config.map_center_lat, model.config.map_center_lon)
@@ -1003,6 +1152,7 @@ with tab_map:
                     pid_n = ap["id"] if ap["id"] not in model.pipes else f"P-{len(model.pipes) + 1}"
                     u_o, d_o = model.nodes.get(ap["from_node"]), model.nodes.get(ap["to_node"])
                     model.pipes[pid_n] = PipeData(pipe_id=pid_n, from_node=ap["from_node"], to_node=ap["to_node"], mode=ap.get("mode", "gravity"), material=ap.get("material", draft_mat), dn_mm=int(ap.get("dn_mm", draft_dn)), length_m=float(ap.get("length_m", 25.0)), il_up_m=u_o.il_out_m if u_o else 10.2, il_down_m=d_o.il_out_m if d_o else 9.9)
+                sync_pipe_lengths_from_nodes(model)
                 st.success("Added drawn nodes & pipes.")
                 st.rerun()
             except Exception as exc:
