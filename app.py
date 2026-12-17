@@ -1,4 +1,4 @@
-from sewer_engine import NetworkModel, NodeData, PipeData, ProjectConfig, compute_network_hydraulics
+from Bird Eye STS import NetworkModel, NodeData, PipeData, ProjectConfig, compute_network_hydraulics
 
 model = NetworkModel(
     config=ProjectConfig(guideline_mode="MSIG_V1_ADDENDUM"),
