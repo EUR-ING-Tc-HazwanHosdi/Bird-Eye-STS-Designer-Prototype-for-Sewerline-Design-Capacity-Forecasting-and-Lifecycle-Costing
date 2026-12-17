@@ -1,10 +1,3 @@
-with open("app.py", "r", encoding="utf-8") as f:
-    full_app = f.read()
-
-compile(full_app, "app.py", "exec")
-print(full_app)
-
-Code output
 from __future__ import annotations
 
 import base64
