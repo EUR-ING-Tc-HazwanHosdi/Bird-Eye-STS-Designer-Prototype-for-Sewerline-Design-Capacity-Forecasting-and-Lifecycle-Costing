@@ -8,13 +8,14 @@ import json
 import math
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from PIL import Image
 import streamlit as st
 import streamlit.components.v1 as components
 
 # ===========================================================================
-# 1. MSIG VOL. 1 & VOL. 3 HYDRAULIC & VALIDATION ENGINE (STANDALONE)
+# 1. MSIG VOL. 1 & VOL. 3 HYDRAULIC & VALIDATION ENGINE
 # ===========================================================================
 
 G = 9.81
@@ -59,6 +60,11 @@ class NodeData:
     on_unstable_ground: bool = False
     modern_cleaning_eq: bool = False
     special_structural_cover: bool = False
+    # Manhole / Chamber Adders
+    drop_manhole: bool = False
+    watertight_seal: bool = False
+    steps_ladder_adder: bool = False
+    mh_custom_adder_rm: float = 0.0
 
 
 @dataclass
@@ -76,6 +82,10 @@ class PipeData:
     aggressive_soil_or_waste: bool = False
     k_losses: float = 1.5
     static_head_m: float = 0.0
+    # Pipe Adders
+    haunching_concrete: bool = False
+    shoring_dewatering: bool = False
+    pipe_custom_adder_per_m: float = 0.0
 
 
 @dataclass
@@ -86,6 +96,11 @@ class ProjectConfig:
     map_center_lat: float = 5.2831
     map_center_lon: float = 115.2308
     map_layer: str = "Google Satellite + Labels"
+    # Future Development Forecast Parameters
+    forecast_horizon_yr: int = 15
+    development_pattern: str = "Mixed Residential & Commercial"
+    annual_pe_growth_pct: float = 4.5
+    infill_pe_add: float = 150.0
 
 
 @dataclass
@@ -390,42 +405,126 @@ def compute_network_hydraulics(
 
 
 # ===========================================================================
-# 2. COSTING, BOQ & GEO-CONVERSION HELPERS
+# 2. MACHINE LEARNING COST & RATE UPDATER ENGINE
 # ===========================================================================
 
-PIPE_SUPPLY_RATE_PER_M: dict[tuple[str, int], float] = {
-    ("VC", 150): 110.0, ("VC", 225): 165.0, ("VC", 300): 240.0,
-    ("PVC-U", 150): 95.0, ("PVC-U", 225): 145.0, ("PVC-U", 300): 210.0,
+DEFAULT_PIPE_RATES: dict[tuple[str, int], float] = {
+    ("VC", 150): 110.0, ("VC", 225): 165.0, ("VC", 300): 240.0, ("VC", 375): 315.0, ("VC", 450): 410.0,
+    ("PVC-U", 150): 95.0, ("PVC-U", 225): 145.0, ("PVC-U", 300): 210.0, ("PVC-U", 375): 275.0,
     ("RC", 600): 420.0, ("RC", 750): 540.0, ("RC", 900): 690.0,
-    ("HDPE_Solid", 150): 120.0, ("HDPE_Solid", 200): 165.0,
-    ("HDPE_Solid", 250): 225.0, ("HDPE_Solid", 300): 290.0,
-    ("DI", 150): 260.0, ("DI", 200): 320.0, ("DI", 300): 460.0,
-    ("GRP", 600): 510.0,
+    ("HDPE_Solid", 150): 120.0, ("HDPE_Solid", 200): 165.0, ("HDPE_Solid", 250): 225.0, ("HDPE_Solid", 300): 290.0,
+    ("HDPE_Profile", 225): 155.0, ("HDPE_Profile", 300): 220.0, ("HDPE_Profile", 450): 360.0, ("HDPE_Profile", 600): 490.0,
+    ("DI", 150): 260.0, ("DI", 200): 320.0, ("DI", 250): 390.0, ("DI", 300): 460.0,
+    ("GRP", 300): 285.0, ("GRP", 450): 395.0, ("GRP", 600): 510.0,
+    ("ABS", 150): 105.0, ("ABS", 225): 158.0, ("ABS", 300): 228.0,
+    ("Steel", 150): 275.0, ("Steel", 225): 365.0, ("Steel", 300): 485.0,
 }
 
-EXCAV_RATE_PER_M3 = 48.0
-BEDDING_RATE_PER_M = 85.0
-MANHOLE_BASE_RATE = 4800.0
-MANHOLE_DEPTH_SURCHARGE = 1450.0
-SPS_LUMP_SUM = 450_000.0
-STP_LUMP_SUM = 1_850_000.0
+DEFAULT_RATES_STATE: dict[str, Any] = {
+    "pipe_supply": {f"{m}_{dn}": r for (m, dn), r in DEFAULT_PIPE_RATES.items()},
+    "excav_rate_m3": 48.0,
+    "bedding_rate_m": 85.0,
+    "mh_base_rate": 4800.0,
+    "mh_depth_surcharge": 1450.0,
+    "sps_lump_sum": 450_000.0,
+    "stp_lump_sum": 1_850_000.0,
+    "pipe_fittings_per_m": 28.0,
+    "pipe_aggressive_per_m": 35.0,
+    "pipe_haunching_per_m": 42.0,
+    "pipe_shoring_per_m": 65.0,
+    "mh_drop_rm": 1850.0,
+    "mh_cover_rm": 1200.0,
+    "mh_seal_rm": 950.0,
+    "mh_steps_rm": 750.0,
+    "mh_unstable_rm": 2400.0,
+    "ml_observations": [
+        {"year": 2022, "dn_mm": 225.0, "depth_m": 1.8, "soil_idx": 1.0, "region_idx": 1.0, "unit_rm_m": 245.0},
+        {"year": 2023, "dn_mm": 225.0, "depth_m": 2.2, "soil_idx": 1.15, "region_idx": 1.05, "unit_rm_m": 268.0},
+        {"year": 2024, "dn_mm": 300.0, "depth_m": 2.5, "soil_idx": 1.2, "region_idx": 1.1, "unit_rm_m": 342.0},
+        {"year": 2025, "dn_mm": 300.0, "depth_m": 2.8, "soil_idx": 1.25, "region_idx": 1.15, "unit_rm_m": 374.0},
+        {"year": 2026, "dn_mm": 225.0, "depth_m": 2.4, "soil_idx": 1.2, "region_idx": 1.15, "unit_rm_m": 305.0},
+    ],
+    "last_ml_r2": None,
+    "last_ml_mae": None,
+}
 
 
-def get_pipe_supply_rate(material: str, dn_mm: int) -> float:
-    return PIPE_SUPPLY_RATE_PER_M.get((material, dn_mm), round(0.85 * dn_mm, 2))
+def fit_ml_cost_model(observations: list[dict[str, float]]) -> tuple[np.ndarray, float, float]:
+    """Fits a regularized ridge regression model predicting unit cost (RM/m) from diameter, depth, year, and site indices."""
+    if len(observations) < 2:
+        w = np.array([150.0, 0.45, 22.0, 12.0, 35.0, 40.0])
+        return w, 0.0, 0.0
+
+    X_rows = []
+    y_vals = []
+    for row in observations:
+        yr_offset = float(row.get("year", 2026.0)) - 2020.0
+        dn_scale = float(row.get("dn_mm", 225.0)) / 100.0
+        depth_m = float(row.get("depth_m", 2.0))
+        soil_idx = float(row.get("soil_idx", 1.0))
+        reg_idx = float(row.get("region_idx", 1.0))
+        X_rows.append([1.0, yr_offset, dn_scale, depth_m, soil_idx, reg_idx])
+        y_vals.append(float(row.get("unit_rm_m", 280.0)))
+
+    X = np.array(X_rows, dtype=float)
+    y = np.array(y_vals, dtype=float)
+    reg = np.eye(X.shape[1]) * 0.5
+    reg[0, 0] = 0.0
+    w = np.linalg.solve(X.T @ X + reg, X.T @ y)
+    preds = X @ w
+    mae = float(np.mean(np.abs(y - preds)))
+    ss_res = float(np.sum((y - preds) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-9 else 1.0
+    return w, r2, mae
 
 
-def compute_pipe_cost(pipe: PipeData, u_node: NodeData, d_node: NodeData) -> dict[str, float]:
+def ml_predict_unit_rate(w: np.ndarray, year: float, dn_mm: float, depth_m: float, soil_idx: float, reg_idx: float) -> float:
+    x = np.array([1.0, float(year) - 2020.0, float(dn_mm) / 100.0, float(depth_m), float(soil_idx), float(reg_idx)], dtype=float)
+    return max(float(x @ w), 50.0)
+
+
+# ===========================================================================
+# 3. COSTING, ADDERS, FUTURE DEVELOPMENT FORECAST & BOQ HELPERS
+# ===========================================================================
+
+def get_pipe_supply_rate(rates: dict[str, Any], material: str, dn_mm: int) -> float:
+    key = f"{material}_{dn_mm}"
+    if key in rates["pipe_supply"]:
+        return float(rates["pipe_supply"][key])
+    return round(0.85 * dn_mm, 2)
+
+
+def compute_pipe_adder_breakdown(pipe: PipeData, rates: dict[str, Any]) -> dict[str, float]:
+    fittings_rm = (float(rates["pipe_fittings_per_m"]) if pipe.has_fittings else 0.0) * pipe.length_m
+    aggressive_rm = (float(rates["pipe_aggressive_per_m"]) if pipe.aggressive_soil_or_waste else 0.0) * pipe.length_m
+    haunching_rm = (float(rates["pipe_haunching_per_m"]) if pipe.haunching_concrete else 0.0) * pipe.length_m
+    shoring_rm = (float(rates["pipe_shoring_per_m"]) if pipe.shoring_dewatering else 0.0) * pipe.length_m
+    custom_rm = max(float(pipe.pipe_custom_adder_per_m), 0.0) * pipe.length_m
+    total_adder_rm = fittings_rm + aggressive_rm + haunching_rm + shoring_rm + custom_rm
+    return {
+        "fittings_rm": fittings_rm,
+        "aggressive_rm": aggressive_rm,
+        "haunching_rm": haunching_rm,
+        "shoring_rm": shoring_rm,
+        "custom_rm": custom_rm,
+        "total_adder_rm": total_adder_rm,
+        "adder_per_m": total_adder_rm / max(pipe.length_m, 1e-6),
+    }
+
+
+def compute_pipe_cost(pipe: PipeData, u_node: NodeData, d_node: NodeData, rates: dict[str, Any]) -> dict[str, float]:
     d_m = pipe.dn_mm / 1000.0
     il_u = pipe.il_up_m if pipe.il_up_m is not None else u_node.il_out_m
     il_d = pipe.il_down_m if pipe.il_down_m is not None else d_node.il_out_m
     avg_depth = 0.5 * (max(u_node.gl_m - il_u, 1.2) + max(d_node.gl_m - il_d, 1.2))
     trench_width = max(d_m + 0.6, 0.9)
     excav_vol_m3 = trench_width * avg_depth * pipe.length_m
-    excav_cost = excav_vol_m3 * EXCAV_RATE_PER_M3
-    supply_cost = get_pipe_supply_rate(pipe.material, pipe.dn_mm) * pipe.length_m
-    bedding_cost = BEDDING_RATE_PER_M * pipe.length_m
-    total_cost = excav_cost + supply_cost + bedding_cost
+    excav_cost = excav_vol_m3 * float(rates["excav_rate_m3"])
+    supply_cost = get_pipe_supply_rate(rates, pipe.material, pipe.dn_mm) * pipe.length_m
+    bedding_cost = float(rates["bedding_rate_m"]) * pipe.length_m
+    adders = compute_pipe_adder_breakdown(pipe, rates)
+    total_cost = excav_cost + supply_cost + bedding_cost + adders["total_adder_rm"]
     return {
         "avg_depth_m": avg_depth,
         "trench_width_m": trench_width,
@@ -433,20 +532,101 @@ def compute_pipe_cost(pipe: PipeData, u_node: NodeData, d_node: NodeData) -> dic
         "excav_cost": excav_cost,
         "supply_cost": supply_cost,
         "bedding_cost": bedding_cost,
+        "pipe_adders_cost": adders["total_adder_rm"],
         "total_cost": total_cost,
         "unit_rate_per_m": total_cost / max(pipe.length_m, 1e-6),
     }
 
 
-def compute_node_cost(node: NodeData) -> float:
+def compute_node_cost_breakdown(node: NodeData, rates: dict[str, Any]) -> dict[str, float]:
     if node.kind == "pump_station":
-        return SPS_LUMP_SUM
+        v = float(rates["sps_lump_sum"])
+        return {"base_cost": v, "depth_surcharge": 0.0, "adders_cost": 0.0, "total_cost": v}
     if node.kind == "stp":
-        return STP_LUMP_SUM
+        v = float(rates["stp_lump_sum"])
+        return {"base_cost": v, "depth_surcharge": 0.0, "adders_cost": 0.0, "total_cost": v}
     if node.kind == "outfall":
-        return 0.0
+        return {"base_cost": 0.0, "depth_surcharge": 0.0, "adders_cost": 0.0, "total_cost": 0.0}
+
     depth = max(node.gl_m - node.il_out_m, 1.2)
-    return MANHOLE_BASE_RATE + (max(depth - 2.0, 0.0) * MANHOLE_DEPTH_SURCHARGE)
+    base = float(rates["mh_base_rate"])
+    depth_surcharge = max(depth - 2.0, 0.0) * float(rates["mh_depth_surcharge"])
+    adders_cost = (
+        (float(rates["mh_drop_rm"]) if node.drop_manhole else 0.0)
+        + (float(rates["mh_cover_rm"]) if node.special_structural_cover else 0.0)
+        + (float(rates["mh_seal_rm"]) if node.watertight_seal else 0.0)
+        + (float(rates["mh_steps_rm"]) if node.steps_ladder_adder else 0.0)
+        + (float(rates["mh_unstable_rm"]) if node.on_unstable_ground else 0.0)
+        + max(float(node.mh_custom_adder_rm), 0.0)
+    )
+    return {
+        "base_cost": base,
+        "depth_surcharge": depth_surcharge,
+        "adders_cost": adders_cost,
+        "total_cost": base + depth_surcharge + adders_cost,
+    }
+
+
+def compute_node_cost(node: NodeData, rates: dict[str, Any]) -> float:
+    return compute_node_cost_breakdown(node, rates)["total_cost"]
+
+
+PATTERN_MULTIPLIERS: dict[str, float] = {
+    "Low-Density Residential / Kampong": 1.15,
+    "Medium/High-Density Residential": 1.35,
+    "Mixed Residential & Commercial": 1.50,
+    "Industrial / Light Commercial": 1.75,
+    "Transit-Oriented / Masterplan Growth": 1.95,
+}
+
+STANDARD_DN_SERIES = [150, 200, 225, 250, 300, 375, 450, 600, 750, 900, 1050, 1200]
+
+
+def recommend_future_dn(current_dn: int, q_peak_future_l_s: float, slope: float, material: str, guideline_mode: str) -> int:
+    props = _material_props(material)
+    eff_slope = max(slope, 0.0025)
+    for dn in STANDARD_DN_SERIES:
+        if dn < current_dn:
+            continue
+        d_m = dn / 1000.0
+        a_full = math.pi * (d_m ** 2) / 4.0
+        v_full = colebrook_white_velocity(d_m, eff_slope, props["ks_new_m"])
+        q_cap_l_s = v_full * a_full * 1000.0
+        if q_cap_l_s * 0.75 >= q_peak_future_l_s:
+            return dn
+    return STANDARD_DN_SERIES[-1]
+
+
+def compute_future_forecast(model: NetworkModel, pe_cum: dict[str, float], pipe_results: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    cfg = model.config
+    pat_mult = PATTERN_MULTIPLIERS.get(cfg.development_pattern, 1.45)
+    growth_factor = ((1.0 + cfg.annual_pe_growth_pct / 100.0) ** cfg.forecast_horizon_yr) * (0.7 + 0.3 * pat_mult)
+    rows: list[dict[str, Any]] = []
+
+    for pid, p in model.pipes.items():
+        if p.from_node not in model.nodes or p.to_node not in model.nodes:
+            continue
+        base_pe = pe_cum.get(p.from_node, model.nodes[p.from_node].local_pe)
+        future_pe = max((base_pe + cfg.infill_pe_add) * growth_factor, base_pe)
+        q_fut_pk_l_s = q_peak_m3_s(future_pe, cfg.guideline_mode) * 1000.0
+        res = pipe_results.get(pid, {})
+        slope = float(res.get("slope", 0.003))
+        q_cap_now_l_s = float(res.get("q_cap_l_s", 1.0))
+        fut_util = q_fut_pk_l_s / max(q_cap_now_l_s, 1e-6)
+        rec_dn = recommend_future_dn(p.dn_mm, q_fut_pk_l_s, slope, p.material, cfg.guideline_mode)
+        status = "Upsize Required" if rec_dn > p.dn_mm else ("Near Capacity" if fut_util > 0.75 else "Adequate")
+        rows.append({
+            "pipe_id": pid,
+            "route": f"{p.from_node} → {p.to_node}",
+            "pe_now": round(base_pe, 0),
+            f"pe_yr{cfg.forecast_horizon_yr}": round(future_pe, 0),
+            f"q_peak_fut_l_s": round(q_fut_pk_l_s, 2),
+            "fut_cap_ratio": round(fut_util, 2),
+            "dn_now": p.dn_mm,
+            "dn_recommended": rec_dn,
+            "status": status,
+        })
+    return rows
 
 
 def xy_to_latlon(x_m: float, y_m: float, center_lat: float, center_lon: float) -> tuple[float, float]:
@@ -485,12 +665,62 @@ def build_blank_model(center_lat: float = 5.2831, center_lon: float = 115.2308) 
     )
 
 
+def build_longitudinal_df(model: NetworkModel, pipe_results: dict[str, dict[str, Any]]) -> pd.DataFrame:
+    if not model.nodes:
+        return pd.DataFrame()
+    ordered_nids: list[str] = []
+    if model.pipes:
+        for pid, p in model.pipes.items():
+            if p.from_node in model.nodes and p.from_node not in ordered_nids:
+                ordered_nids.append(p.from_node)
+            if p.to_node in model.nodes and p.to_node not in ordered_nids:
+                ordered_nids.append(p.to_node)
+    for nid in model.nodes:
+        if nid not in ordered_nids:
+            ordered_nids.append(nid)
+
+    chain_dist = 0.0
+    rows: list[dict[str, Any]] = []
+    for idx, nid in enumerate(ordered_nids):
+        n = model.nodes[nid]
+        if idx > 0:
+            prev_n = model.nodes[ordered_nids[idx - 1]]
+            seg_len = None
+            for p in model.pipes.values():
+                if p.from_node == prev_n.node_id and p.to_node == nid:
+                    seg_len = p.length_m
+                    break
+            if seg_len is None:
+                seg_len = max(math.hypot(n.x_m - prev_n.x_m, n.y_m - prev_n.y_m), 10.0)
+            chain_dist += seg_len
+
+        dn_mm = 225
+        for p in model.pipes.values():
+            if p.from_node == nid or p.to_node == nid:
+                dn_mm = p.dn_mm
+                break
+
+        crown_m = n.il_out_m + (dn_mm / 1000.0)
+        depth_m = max(n.gl_m - n.il_out_m, 0.0)
+        rows.append({
+            "chainage_m": round(chain_dist, 1),
+            "node_id": nid,
+            "kind": n.kind,
+            "gl_m": round(n.gl_m, 2),
+            "crown_m": round(crown_m, 2),
+            "il_m": round(n.il_out_m, 2),
+            "depth_m": round(depth_m, 2),
+        })
+    return pd.DataFrame(rows)
+
+
 # ===========================================================================
-# 3. INTERACTIVE DRAG-AND-DROP GOOGLE MAPS + DRAWING OVERLAY STUDIO
+# 4. INTERACTIVE DRAG-AND-DROP GOOGLE MAPS + DRAWING OVERLAY STUDIO
 # ===========================================================================
 
 def render_interactive_drag_map(
     model: NetworkModel,
+    rates: dict[str, Any],
     pe_cum: dict[str, float],
     pipe_results: dict[str, dict[str, Any]],
     issue_map: dict[str, str],
@@ -502,7 +732,7 @@ def render_interactive_drag_map(
     draft_material: str,
     draft_dn: int,
     draft_pe: float,
-) -> dict[str, Any] | None:
+) -> None:
     c_lat = model.config.map_center_lat
     c_lon = model.config.map_center_lon
 
@@ -520,6 +750,7 @@ def render_interactive_drag_map(
         color = "#a78bfa" if n.kind == "stp" else ("#38bdf8" if n.kind == "pump_station" else (
             "#f87171" if st_n == "ERROR" else ("#fbbf24" if st_n == "WARNING" else "#34d399")
         ))
+        nb = compute_node_cost_breakdown(n, rates)
         nodes_payload.append({
             "id": nid,
             "kind": n.kind,
@@ -529,7 +760,8 @@ def render_interactive_drag_map(
             "il": n.il_out_m,
             "depth": round(max(n.gl_m - n.il_out_m, 0.0), 2),
             "pe": pe_cum.get(nid, n.local_pe),
-            "cost": round(compute_node_cost(n), 0),
+            "adders": round(nb["adders_cost"], 0),
+            "cost": round(nb["total_cost"], 0),
             "color": color,
         })
 
@@ -541,7 +773,7 @@ def render_interactive_drag_map(
         ulat, ulon = (u.lat, u.lon) if (u.lat is not None and u.lon is not None) else xy_to_latlon(u.x_m, u.y_m, c_lat, c_lon)
         dlat, dlon = (d.lat, d.lon) if (d.lat is not None and d.lon is not None) else xy_to_latlon(d.x_m, d.y_m, c_lat, c_lon)
         res = pipe_results.get(pid, {})
-        ci = compute_pipe_cost(p, u, d)
+        ci = compute_pipe_cost(p, u, d, rates)
         st_p = issue_map.get(pid, "OK")
         p_color = "#f87171" if st_p == "ERROR" else ("#fbbf24" if st_p == "WARNING" else (
             "#38bdf8" if p.mode == "force_main" else "#34d399"
@@ -559,6 +791,7 @@ def render_interactive_drag_map(
             "desc": f"DN{p.dn_mm} {p.material}",
             "len": p.length_m,
             "vel": v_val,
+            "adders": round(ci["pipe_adders_cost"], 0),
             "cost": round(ci["total_cost"], 0),
             "color": p_color,
         })
@@ -579,7 +812,7 @@ def render_interactive_drag_map(
       <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
       <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
       <style>
-        html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 535px; background: #0b1220; border-radius: 10px; }}
+        html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 530px; background: #0b1220; border-radius: 10px; }}
         .hud-top {{
           position: absolute; top: 10px; right: 10px; z-index: 1000;
           background: rgba(15, 23, 42, 0.90); color: #e2e8f0; border: 1px solid #38bdf8;
@@ -589,13 +822,7 @@ def render_interactive_drag_map(
           position: absolute; bottom: 10px; left: 10px; z-index: 1000;
           background: rgba(15, 23, 42, 0.90); color: #e2e8f0; border: 1px solid #334155;
           padding: 6px 11px; border-radius: 7px; font-family: monospace; font-size: 12px;
-          display: flex; align-items: center; gap: 10px;
         }}
-        .apply-btn {{
-          background: #10b981; color: #052e16; border: none; border-radius: 5px;
-          padding: 4px 10px; font-weight: 700; cursor: pointer; font-size: 12px;
-        }}
-        .apply-btn:hover {{ background: #34d399; }}
         .node-pin {{
           width: 16px; height: 16px; border-radius: 50%;
           border: 2px solid #0f172a; box-shadow: 0 0 0 2px rgba(255,255,255,0.65);
@@ -609,13 +836,12 @@ def render_interactive_drag_map(
     </head>
     <body>
       <div id="map"></div>
-      <div class="hud-top" id="modeHint">
+      <div class="hud-top">
         <b>Tool:</b> {tool_mode}<br/>
-        <span id="hintSub">Drag any node marker directly to move it &amp; auto-update pipe length.</span>
+        <span id="hintSub">Drag any pin directly to move it; pipe lines &amp; lengths update live.</span>
       </div>
       <div class="hud-bottom">
-        <span id="statusText">Drag nodes or click map to place/connect</span>
-        <button class="apply-btn" id="saveBtn" onclick="pushChanges()">Save Map Edits</button>
+        <span id="statusText">Drag pins or click map to inspect / place elements</span>
       </div>
       <script>
         const cLat = {c_lat};
@@ -671,7 +897,7 @@ def render_interactive_drag_map(
               const newLen = haversineMeters(uPt[0], uPt[1], dPt[0], dPt[1]);
               p.len = newLen;
               polylinesById[p.id].setPopupContent(
-                `<b>${{p.id}}</b> (${{p.from}} → ${{p.to}})<br>${{p.desc}} | Len: <b>${{newLen}} m</b><br>Vel: ${{p.vel}} m/s | Cost: RM ${{p.cost.toLocaleString()}}`
+                `<b>${{p.id}}</b> (${{p.from}} → ${{p.to}})<br>${{p.desc}} | Len: <b>${{newLen}} m</b><br>Vel: ${{p.vel}} m/s | Adders: RM ${{p.adders.toLocaleString()}} | Cost: RM ${{p.cost.toLocaleString()}}`
               );
             }}
           }});
@@ -681,25 +907,21 @@ def render_interactive_drag_map(
           if (toolMode !== 'Drag-Draw Pipe') return;
           if (!pipeStartNode) {{
             pipeStartNode = nid;
-            document.getElementById('hintSub').innerHTML = `From <b>${{nid}}</b> selected — click target node or empty map spot to drop end node.`;
+            document.getElementById('hintSub').innerHTML = `From <b>${{nid}}</b> selected — click target node or empty map spot.`;
           }} else if (pipeStartNode !== nid) {{
             const pid = `P-${{pipesData.length + addedPipes.length + 1}}`;
             const uPt = getCurrentCoords(pipeStartNode);
             const dPt = getCurrentCoords(nid);
             const dist = (uPt && dPt) ? haversineMeters(uPt[0], uPt[1], dPt[0], dPt[1]) : 30.0;
-            addedPipes.push({{
-              id: pid, from: pipeStartNode, to: nid,
-              mode: draftPipeKind, material: draftMat, dn_mm: draftDn, length_m: Math.max(dist, 5.0)
-            }});
+            addedPipes.push({{ id: pid, from: pipeStartNode, to: nid, mode: draftPipeKind, material: draftMat, dn_mm: draftDn, length_m: Math.max(dist, 5.0) }});
             const poly = L.polyline([uPt, dPt], {{
               color: draftPipeKind === 'force_main' ? '#38bdf8' : '#34d399',
               weight: 4,
               dashArray: draftPipeKind === 'force_main' ? '8, 6' : null
             }}).addTo(map);
             poly.bindPopup(`<b>${{pid}}</b> (${{pipeStartNode}} → ${{nid}}) | DN${{draftDn}} ${{draftMat}} | ${{dist}} m`);
-            document.getElementById('statusText').innerText = `Connected ${{pipeStartNode}} → ${{nid}} (${{pid}}). Click "Save Map Edits".`;
+            document.getElementById('statusText').innerText = `Connected ${{pipeStartNode}} → ${{nid}} (${{pid}}, ${{dist}} m).`;
             pipeStartNode = null;
-            document.getElementById('hintSub').innerHTML = `Click first node (or empty map spot) to start a pipe.`;
           }}
         }}
 
@@ -716,9 +938,8 @@ def render_interactive_drag_map(
           m.bindPopup(
             `<b>${{nObj.id}}</b> (${{nObj.kind}})<br>` +
             `GL: +${{nObj.gl || 12}} m | IL: +${{nObj.il || 10.2}} m | Depth: ${{nObj.depth || 1.8}} m<br>` +
-            `Cum PE: ${{nObj.pe || 0}} | Drag pin to reposition`
+            `Cum PE: ${{nObj.pe || 0}} | Adders: RM ${{(nObj.adders || 0).toLocaleString()}}`
           );
-
           m.on('dragend', function(ev) {{
             const pt = ev.target.getLatLng();
             movedNodeCoords[nObj.id] = [pt.lat, pt.lon];
@@ -727,13 +948,9 @@ def render_interactive_drag_map(
               if (item) {{ item.lat = pt.lat; item.lon = pt.lon; }}
             }}
             refreshPipesVisual();
-            document.getElementById('statusText').innerText = `Moved ${{nObj.id}} → (${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}}). Click "Save Map Edits".`;
+            document.getElementById('statusText').innerText = `Moved ${{nObj.id}} → (${{pt.lat.toFixed(6)}}, ${{pt.lon.toFixed(6)}})`;
           }});
-
-          m.on('click', function() {{
-            handleNodeClickForPipe(nObj.id);
-          }});
-
+          m.on('click', function() {{ handleNodeClickForPipe(nObj.id); }});
           markersById[nObj.id] = m;
         }}
 
@@ -746,17 +963,13 @@ def render_interactive_drag_map(
           poly.bindPopup(
             `<b>${{p.id}}</b> (${{p.from}} → ${{p.to}})<br>` +
             `${{p.desc}} | Len: <b>${{p.len}} m</b><br>` +
-            `Vel: ${{p.vel}} m/s | Cost: RM ${{p.cost.toLocaleString()}}`
+            `Vel: ${{p.vel}} m/s | Adders: RM ${{p.adders.toLocaleString()}} | Cost: RM ${{p.cost.toLocaleString()}}`
           );
           polylinesById[p.id] = poly;
         }});
 
         const fitPts = [];
-        nodesData.forEach(n => {{
-          fitPts.push([n.lat, n.lon]);
-          addDraggableMarker(n, false);
-        }});
-
+        nodesData.forEach(n => {{ fitPts.push([n.lat, n.lon]); addDraggableMarker(n, false); }});
         if (fitPts.length > 0) {{
           const allPts = overlayCfg ? fitPts.concat([overlayCfg.bounds[0], overlayCfg.bounds[1]]) : fitPts;
           map.fitBounds(allPts, {{ padding: [30, 30] }});
@@ -769,64 +982,46 @@ def render_interactive_drag_map(
           const lon = e.latlng.lng;
           if (toolMode === 'Drop Node on Click') {{
             const nid = `MH-${{nodesData.length + addedNodes.length + 1}}`;
-            const kind = draftPipeKind === 'stp' ? 'stp' : (draftPipeKind === 'pump_station' ? 'pump_station' : 'manhole');
+            const kind = ['manhole', 'inspection_chamber', 'pump_station', 'stp'].includes(draftPipeKind) ? draftPipeKind : 'manhole';
             const color = kind === 'stp' ? '#a78bfa' : (kind === 'pump_station' ? '#38bdf8' : '#34d399');
-            const newNode = {{ id: nid, kind: kind, lat: lat, lon: lon, gl: 12.0, il: 10.2, depth: 1.8, pe: draftPe, color: color }};
+            const newNode = {{ id: nid, kind: kind, lat: lat, lon: lon, gl: 12.0, il: 10.2, depth: 1.8, pe: draftPe, adders: 0, color: color }};
             addedNodes.push(newNode);
             addDraggableMarker(newNode, true);
-            document.getElementById('statusText').innerText = `Dropped ${{nid}} at (${{lat.toFixed(6)}}, ${{lon.toFixed(6)}}). Drag pin or click "Save Map Edits".`;
+            document.getElementById('statusText').innerText = `Dropped ${{nid}} (${{kind}}) at (${{lat.toFixed(6)}}, ${{lon.toFixed(6)}})`;
           }} else if (toolMode === 'Drag-Draw Pipe' && pipeStartNode) {{
             const endNid = `MH-${{nodesData.length + addedNodes.length + 1}}`;
-            const newEnd = {{ id: endNid, kind: 'manhole', lat: lat, lon: lon, gl: 11.8, il: 9.9, depth: 1.9, pe: draftPe, color: '#34d399' }};
+            const newEnd = {{ id: endNid, kind: 'manhole', lat: lat, lon: lon, gl: 11.8, il: 9.9, depth: 1.9, pe: draftPe, adders: 0, color: '#34d399' }};
             addedNodes.push(newEnd);
             addDraggableMarker(newEnd, true);
-
             const pid = `P-${{pipesData.length + addedPipes.length + 1}}`;
             const uPt = getCurrentCoords(pipeStartNode);
             const dist = uPt ? haversineMeters(uPt[0], uPt[1], lat, lon) : 35.0;
-            addedPipes.push({{
-              id: pid, from: pipeStartNode, to: endNid,
-              mode: draftPipeKind, material: draftMat, dn_mm: draftDn, length_m: Math.max(dist, 5.0)
-            }});
+            addedPipes.push({{ id: pid, from: pipeStartNode, to: endNid, mode: draftPipeKind, material: draftMat, dn_mm: draftDn, length_m: Math.max(dist, 5.0) }});
             const poly = L.polyline([uPt, [lat, lon]], {{
               color: draftPipeKind === 'force_main' ? '#38bdf8' : '#34d399',
               weight: 4,
               dashArray: draftPipeKind === 'force_main' ? '8, 6' : null
             }}).addTo(map);
             poly.bindPopup(`<b>${{pid}}</b> (${{pipeStartNode}} → ${{endNid}}) | DN${{draftDn}} ${{draftMat}} | ${{dist}} m`);
-            document.getElementById('statusText').innerText = `Dropped ${{endNid}} & drew ${{pid}} (${{dist}} m). Click "Save Map Edits".`;
+            document.getElementById('statusText').innerText = `Dropped ${{endNid}} & drew ${{pid}} (${{dist}} m).`;
             pipeStartNode = endNid;
-            document.getElementById('hintSub').innerHTML = `Chain continues from <b>${{endNid}}</b> — click next spot/node or switch tool.`;
           }} else {{
             document.getElementById('statusText').innerText = `Lat: ${{lat.toFixed(6)}}, Lon: ${{lon.toFixed(6)}}`;
           }}
         }});
-
-        function pushChanges() {{
-          const payload = {{
-            moved: movedNodeCoords,
-            added_nodes: addedNodes,
-            added_pipes: addedPipes
-          }};
-          window.parent.postMessage({{
-            type: 'streamlit:setComponentValue',
-            value: payload
-          }}, '*');
-          document.getElementById('statusText').innerText = 'Syncing map edits to hydraulic & BOQ engine...';
-        }}
       </script>
     </body>
     </html>
     """
-    return components.html(html, height=545)
+    components.html(html, height=540)
 
 
 # ===========================================================================
-# 4. MAIN STANDALONE STREAMLIT APP
+# 5. MAIN STANDALONE STREAMLIT APPLICATION
 # ===========================================================================
 
 st.set_page_config(
-    page_title="Interactive Drag-and-Drop Sewerline & BOQ Studio",
+    page_title="Sewerline Design, MSIG, Forecast, Long-Section & ML Studio",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -835,7 +1030,7 @@ st.markdown(
     """
     <style>
     .stApp { background-color: #0b1220; color: #e2e8f0; }
-    .block-container { padding-top: 0.8rem; padding-bottom: 1.1rem; max-width: 100%; }
+    .block-container { padding-top: 0.75rem; padding-bottom: 1.1rem; max-width: 100%; }
     .panel-card {
         background: #111b2e; border: 1px solid #233350; border-radius: 10px;
         padding: 12px 14px; margin-bottom: 10px;
@@ -863,6 +1058,8 @@ st.markdown(
 
 if "model" not in st.session_state:
     st.session_state.model = build_blank_model(center_lat=5.2831, center_lon=115.2308)
+if "rates" not in st.session_state:
+    st.session_state.rates = json.loads(json.dumps(DEFAULT_RATES_STATE))
 if "overlay_bytes" not in st.session_state:
     st.session_state.overlay_bytes = None
 if "overlay_span_m" not in st.session_state:
@@ -875,10 +1072,11 @@ if "overlay_offset_y" not in st.session_state:
     st.session_state.overlay_offset_y = 0.0
 
 model: NetworkModel = st.session_state.model
+rates: dict[str, Any] = st.session_state.rates
 
 h1, h2, h3, h4 = st.columns([2.7, 1.1, 1.0, 0.7])
 with h1:
-    st.markdown("### INTERACTIVE SEWERLINE DESIGN & COSTING STUDIO (DRAG-AND-DROP ON GOOGLE MAPS)")
+    st.markdown("### SEWERLINE DESIGN STUDIO — GOOGLE MAPS, MSIG VOL. 1 & 3, FORECAST, LONG-SECTION & ML")
 with h2:
     model.config.map_layer = st.selectbox(
         "Map Layer",
@@ -894,7 +1092,7 @@ with h3:
         label_visibility="collapsed",
     )
 with h4:
-    if st.button("Clear All", use_container_width=True):
+    if st.button("Reset Blank", use_container_width=True):
         st.session_state.model = build_blank_model(model.config.map_center_lat, model.config.map_center_lon)
         st.rerun()
 
@@ -911,21 +1109,20 @@ tool_mode = st.radio(
     label_visibility="collapsed",
 )
 
-# Quick preset selectors right under toolbar for friction-free placement
 q1, q2, q3, q4 = st.columns(4)
 draft_kind = q1.selectbox(
     "Node / Pipe Kind",
-    ["gravity", "force_main", "manhole", "pump_station", "stp"],
+    ["gravity", "force_main", "manhole", "inspection_chamber", "pump_station", "stp"],
     index=0,
 )
 draft_mat = q2.selectbox(
     "Pipe Material",
-    ["VC", "PVC-U", "HDPE_Solid", "RC", "DI", "GRP", "Steel"],
+    ["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"],
     index=0,
 )
 draft_dn = int(q3.selectbox(
     "Pipe Size DN (mm)",
-    [150, 200, 225, 250, 300, 375, 450, 600, 750, 900],
+    STANDARD_DN_SERIES,
     index=2,
 ))
 draft_pe = float(q4.number_input("Node Catchment PE", value=250.0, min_value=0.0, step=25.0))
@@ -943,7 +1140,7 @@ left_col, right_col = st.columns([2.15, 1.0], gap="medium")
 
 with left_col:
     if tool_mode == "Map Location":
-        with st.expander("Center Google Maps on Your Site", expanded=True):
+        with st.expander("Center Google Maps on Site", expanded=True):
             c1, c2, c3 = st.columns([1.2, 1.2, 1.0])
             new_lat = c1.number_input("Center Latitude", value=float(model.config.map_center_lat), format="%.6f")
             new_lon = c2.number_input("Center Longitude", value=float(model.config.map_center_lon), format="%.6f")
@@ -984,6 +1181,7 @@ with left_col:
 
     render_interactive_drag_map(
         model=model,
+        rates=rates,
         pe_cum=pe_cum,
         pipe_results=pipe_results,
         issue_map=issue_map,
@@ -997,44 +1195,204 @@ with left_col:
         draft_pe=draft_pe,
     )
 
-    # Manual / fine-tune elevation & PE sync bar (no manual coordinate typing needed)
-    with st.expander("Fine-Tune Elevations (GL / IL), PE & Sync Pipe Lengths", expanded=False):
-        if st.button("Auto-Update All Pipe Lengths from Map Positions"):
+    # Add / Remove / Edit Nodes & Pipes (Manhole, Inspection Chamber, Pipe)
+    with st.expander("Add / Remove / Edit Manhole, Inspection Chamber & Pipe (GL, IL, Depth & Adders)", expanded=True):
+        if st.button("Sync Pipe Lengths from Node Offsets"):
             sync_pipe_lengths_from_nodes(model)
             st.rerun()
-        if model.nodes:
-            en_id = st.selectbox("Node to Fine-Tune", list(model.nodes.keys()), key="ft_node")
-            en = model.nodes[en_id]
-            c1, c2, c3 = st.columns(3)
-            en.gl_m = c1.number_input("Ground Level GL (m)", value=float(en.gl_m), step=0.1)
-            en.il_out_m = c2.number_input("Invert Out IL (m)", value=float(en.il_out_m), step=0.1)
-            en.local_pe = c3.number_input("Local PE", value=float(en.local_pe), min_value=0.0, step=25.0)
-        if model.pipes:
-            ep_id = st.selectbox("Pipe to Fine-Tune", list(model.pipes.keys()), key="ft_pipe")
-            ep = model.pipes[ep_id]
-            c1, c2, c3 = st.columns(3)
-            ep.il_up_m = c1.number_input("IL Up (m)", value=float(ep.il_up_m or 10.2), step=0.1)
-            ep.il_down_m = c2.number_input("IL Down (m)", value=float(ep.il_down_m or 9.8), step=0.1)
-            ep.length_m = c3.number_input("Pipe Length (m)", value=float(ep.length_m), min_value=1.0, step=1.0)
 
-    tab_hyd, tab_val = st.tabs(["Hydraulic Results", "MSIG Validation"])
-    with tab_hyd:
+        mgr_tab1, mgr_tab2, mgr_tab3 = st.tabs(["Manhole / IC Manager", "Pipe Manager", "Adders (MH & Pipe)"])
+
+        with mgr_tab1:
+            a_col1, a_col2, a_col3, a_col4, a_col5 = st.columns([1.3, 1.3, 1.0, 1.0, 1.0])
+            new_nid = a_col1.text_input("New Node ID", value=f"MH-{len(model.nodes) + 1}")
+            new_nkind = a_col2.selectbox("Type", ["manhole", "inspection_chamber", "pump_station", "stp", "outfall"], index=0)
+            new_gl = a_col3.number_input("GL (m)", value=12.0, step=0.1)
+            new_il = a_col4.number_input("IL (m)", value=10.2, step=0.1)
+            new_pe = a_col5.number_input("Local PE", value=250.0, min_value=0.0, step=25.0)
+            b_add, b_del = st.columns([1.0, 1.0])
+            if b_add.button("Add Node to Map", type="primary", use_container_width=True):
+                offset_x = 30.0 * len(model.nodes)
+                lat, lon = xy_to_latlon(offset_x, 0.0, model.config.map_center_lat, model.config.map_center_lon)
+                model.nodes[new_nid] = NodeData(
+                    node_id=new_nid, kind=new_nkind, x_m=offset_x, y_m=0.0, lat=lat, lon=lon,
+                    gl_m=new_gl, il_out_m=new_il, local_pe=new_pe,
+                )
+                st.rerun()
+
+            if model.nodes:
+                sel_nid = st.selectbox("Select Node to Edit / Remove", list(model.nodes.keys()), key="sel_node_mgr")
+                nd = model.nodes[sel_nid]
+                e1, e2, e3, e4 = st.columns(4)
+                nd.kind = e1.selectbox("Node Kind", ["manhole", "inspection_chamber", "pump_station", "stp", "outfall"],
+                                       index=["manhole", "inspection_chamber", "pump_station", "stp", "outfall"].index(nd.kind),
+                                       key=f"nk_{sel_nid}")
+                nd.gl_m = e2.number_input("Ground Level GL (m)", value=float(nd.gl_m), step=0.1, key=f"ngl_{sel_nid}")
+                nd.il_out_m = e3.number_input("Invert Level IL (m)", value=float(nd.il_out_m), step=0.1, key=f"nil_{sel_nid}")
+                calc_depth = max(nd.gl_m - nd.il_out_m, 0.0)
+                e4.metric("Computed Depth (m)", f"{calc_depth:.2f} m")
+
+                if b_del.button(f"Remove Node ({sel_nid})", use_container_width=True):
+                    del model.nodes[sel_nid]
+                    model.pipes = {pid: p for pid, p in model.pipes.items() if p.from_node != sel_nid and p.to_node != sel_nid}
+                    st.rerun()
+
+        with mgr_tab2:
+            node_keys = list(model.nodes.keys())
+            if len(node_keys) >= 2:
+                p_col1, p_col2, p_col3, p_col4, p_col5 = st.columns(5)
+                new_pid = p_col1.text_input("New Pipe ID", value=f"P-{len(model.pipes) + 1}")
+                u_id = p_col2.selectbox("From Node", node_keys, index=0, key="p_from_new")
+                d_id = p_col3.selectbox("To Node", node_keys, index=min(1, len(node_keys) - 1), key="p_to_new")
+                p_mat = p_col4.selectbox("Material", ["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"], index=0, key="p_mat_new")
+                p_dn = int(p_col5.selectbox("Size DN (mm)", STANDARD_DN_SERIES, index=2, key="p_dn_new"))
+                if st.button("Connect Pipe Between Nodes", type="primary"):
+                    u_n, d_n = model.nodes[u_id], model.nodes[d_id]
+                    dist = max(round(math.hypot(d_n.x_m - u_n.x_m, d_n.y_m - u_n.y_m), 1), 10.0)
+                    model.pipes[new_pid] = PipeData(
+                        pipe_id=new_pid, from_node=u_id, to_node=d_id,
+                        mode="force_main" if u_n.kind == "pump_station" else "gravity",
+                        material=p_mat, dn_mm=p_dn, length_m=dist,
+                        il_up_m=u_n.il_out_m, il_down_m=d_n.il_out_m,
+                    )
+                    st.rerun()
+
+            if model.pipes:
+                sel_pid = st.selectbox("Select Pipe to Edit / Remove", list(model.pipes.keys()), key="sel_pipe_mgr")
+                pp = model.pipes[sel_pid]
+                pe1, pe2, pe3, pe4 = st.columns(4)
+                pp.material = pe1.selectbox("Pipe Material", ["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"],
+                                            index=["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"].index(pp.material),
+                                            key=f"pm_{sel_pid}")
+                pp.dn_mm = int(pe2.selectbox("Diameter DN (mm)", STANDARD_DN_SERIES,
+                                             index=STANDARD_DN_SERIES.index(pp.dn_mm) if pp.dn_mm in STANDARD_DN_SERIES else 2,
+                                             key=f"pdn_{sel_pid}"))
+                pp.length_m = pe3.number_input("Length (m)", value=float(pp.length_m), min_value=1.0, step=1.0, key=f"plen_{sel_pid}")
+                if pe4.button(f"Delete Pipe ({sel_pid})", use_container_width=True):
+                    del model.pipes[sel_pid]
+                    st.rerun()
+
+                pe5, pe6 = st.columns(2)
+                pp.il_up_m = pe5.number_input("IL Upstream (m)", value=float(pp.il_up_m if pp.il_up_m is not None else 10.2), step=0.1, key=f"pilu_{sel_pid}")
+                pp.il_down_m = pe6.number_input("IL Downstream (m)", value=float(pp.il_down_m if pp.il_down_m is not None else 9.8), step=0.1, key=f"pild_{sel_pid}")
+            else:
+                st.info("Place at least 2 nodes to connect a pipe.")
+
+        with mgr_tab3:
+            ad_mh, ad_p = st.columns(2)
+            with ad_mh:
+                st.markdown("**Manhole / Chamber Adders (RM / nr)**")
+                if model.nodes:
+                    en_id = st.selectbox("Node", list(model.nodes.keys()), key="add_mh_sel")
+                    en = model.nodes[en_id]
+                    en.drop_manhole = st.checkbox(f"Drop Manhole (+RM {rates['mh_drop_rm']:,.0f})", value=bool(en.drop_manhole), key=f"amd_{en_id}")
+                    en.special_structural_cover = st.checkbox(f"Heavy/Structural Cover (+RM {rates['mh_cover_rm']:,.0f})", value=bool(en.special_structural_cover), key=f"amc_{en_id}")
+                    en.watertight_seal = st.checkbox(f"Watertight Seal (+RM {rates['mh_seal_rm']:,.0f})", value=bool(en.watertight_seal), key=f"ams_{en_id}")
+                    en.steps_ladder_adder = st.checkbox(f"Step Irons / Ladder (+RM {rates['mh_steps_rm']:,.0f})", value=bool(en.steps_ladder_adder), key=f"amt_{en_id}")
+                    en.on_unstable_ground = st.checkbox(f"Unstable Ground / Pile (+RM {rates['mh_unstable_rm']:,.0f})", value=bool(en.on_unstable_ground), key=f"amu_{en_id}")
+                    en.mh_custom_adder_rm = st.number_input("Custom MH Adder (RM)", value=float(en.mh_custom_adder_rm), min_value=0.0, step=100.0, key=f"amx_{en_id}")
+            with ad_p:
+                st.markdown("**Pipe Adders (RM / m)**")
+                if model.pipes:
+                    ep_id = st.selectbox("Pipe", list(model.pipes.keys()), key="add_p_sel")
+                    ep = model.pipes[ep_id]
+                    ep.has_fittings = st.checkbox(f"Bends / Fittings (+RM {rates['pipe_fittings_per_m']:.0f}/m)", value=bool(ep.has_fittings), key=f"apf_{ep_id}")
+                    ep.aggressive_soil_or_waste = st.checkbox(f"Aggressive Soil / Lining (+RM {rates['pipe_aggressive_per_m']:.0f}/m)", value=bool(ep.aggressive_soil_or_waste), key=f"apa_{ep_id}")
+                    ep.haunching_concrete = st.checkbox(f"Concrete Haunching (+RM {rates['pipe_haunching_per_m']:.0f}/m)", value=bool(ep.haunching_concrete), key=f"aph_{ep_id}")
+                    ep.shoring_dewatering = st.checkbox(f"Shoring & Dewatering (+RM {rates['pipe_shoring_per_m']:.0f}/m)", value=bool(ep.shoring_dewatering), key=f"aps_{ep_id}")
+                    ep.pipe_custom_adder_per_m = st.number_input("Custom Pipe Adder (RM/m)", value=float(ep.pipe_custom_adder_per_m), min_value=0.0, step=5.0, key=f"apx_{ep_id}")
+
+    # Multi-Tab Engineering Suite: MSIG Compliance, Future Forecast, Longitudinal Section & ML Updater
+    t_msig, t_fcst, t_long, t_ml = st.tabs([
+        "MSIG Vol. 1 & 3 Check",
+        "Future Development Forecast",
+        "Longitudinal Section",
+        "ML Cost & Guideline Updater",
+    ])
+
+    with t_msig:
         if pipe_results:
-            st.dataframe(pd.DataFrame([{"pipe_id": pid, **res} for pid, res in pipe_results.items()]), use_container_width=True, height=195)
-        else:
-            st.info("Switch to 'Drop Node on Click' or 'Drag-Draw Pipe' above and click on the map to build your network.")
-    with tab_val:
+            st.dataframe(pd.DataFrame([{"pipe_id": pid, **res} for pid, res in pipe_results.items()]), use_container_width=True, height=180)
         if issues:
-            st.dataframe(pd.DataFrame([vars(i) for i in issues]), use_container_width=True, height=195)
+            st.dataframe(pd.DataFrame([vars(i) for i in issues]), use_container_width=True, height=180)
         elif model.nodes or model.pipes:
-            st.success("All MSIG Vol. 1 & Vol. 3 checks passed.")
+            st.success("All active MSIG Vol. 1 & Vol. 3 checks passed.")
         else:
-            st.info("Map starts blank — drop nodes or overlay your layout drawing to start.")
+            st.info("Place nodes and pipes on the map to run MSIG Vol. 1 & Vol. 3 hydraulic and compliance checks.")
+
+    with t_fcst:
+        fc1, fc2, fc3, fc4 = st.columns(4)
+        model.config.forecast_horizon_yr = int(fc1.slider("Forecast Horizon (Years)", min_value=5, max_value=30, value=int(model.config.forecast_horizon_yr), step=5))
+        model.config.development_pattern = fc2.selectbox(
+            "Area Development Pattern",
+            list(PATTERN_MULTIPLIERS.keys()),
+            index=list(PATTERN_MULTIPLIERS.keys()).index(model.config.development_pattern),
+        )
+        model.config.annual_pe_growth_pct = fc3.number_input("Annual PE Growth (%)", value=float(model.config.annual_pe_growth_pct), min_value=0.0, max_value=20.0, step=0.5)
+        model.config.infill_pe_add = fc4.number_input("Planned Infill / Catchment PE", value=float(model.config.infill_pe_add), min_value=0.0, step=50.0)
+
+        fcst_rows = compute_future_forecast(model, pe_cum, pipe_results)
+        if fcst_rows:
+            fcst_df = pd.DataFrame(fcst_rows)
+            st.dataframe(fcst_df, use_container_width=True, height=200)
+            if st.button("Apply Recommended Future Pipe Sizes (DN) to Network"):
+                for r in fcst_rows:
+                    pid = r["pipe_id"]
+                    if pid in model.pipes:
+                        model.pipes[pid].dn_mm = int(r["dn_recommended"])
+                st.rerun()
+        else:
+            st.info("Add connected pipes to forecast future PE loading and pipe sizing.")
+
+    with t_long:
+        long_df = build_longitudinal_df(model, pipe_results)
+        if not long_df.empty:
+            chart_df = long_df.set_index("chainage_m")[["gl_m", "crown_m", "il_m"]]
+            st.line_chart(chart_df, height=240)
+            st.dataframe(long_df, use_container_width=True, height=160)
+        else:
+            st.info("Place nodes along your sewer alignment to view the longitudinal section (GL, Crown & Invert).")
+
+    with t_ml:
+        st.markdown("**Machine Learning Cost & Rate Calibration (Ridge Regression on Historical / Tender Data)**")
+        w_vec, ml_r2, ml_mae = fit_ml_cost_model(rates["ml_observations"])
+        m1, m2, m3, m4 = st.columns(4)
+        ml_yr = m1.number_input("Target Cost Year", value=2026, min_value=2020, max_value=2035, step=1)
+        ml_dn = int(m2.selectbox("Calibration Pipe DN", STANDARD_DN_SERIES, index=2, key="ml_dn_sel"))
+        ml_depth = m3.number_input("Avg Trench Depth (m)", value=2.2, min_value=0.8, max_value=10.0, step=0.1)
+        ml_soil = m4.number_input("Subsurface / Soil Factor", value=1.15, min_value=0.7, max_value=2.5, step=0.05)
+
+        pred_rate = ml_predict_unit_rate(w_vec, ml_yr, ml_dn, ml_depth, ml_soil, 1.1)
+        st.info(f"ML Predicted All-In Rate for DN{ml_dn} ({ml_yr}, depth {ml_depth:.1f} m): **RM {pred_rate:,.2f} / m**  |  Model R²: `{ml_r2:.3f}` | MAE: `RM {ml_mae:,.2f}/m`")
+
+        u_col1, u_col2 = st.columns(2)
+        if u_col1.button("Update Active Pipe Supply Rate with ML Calibration", type="primary"):
+            for mat in ["VC", "PVC-U", "HDPE_Solid", "HDPE_Profile", "RC", "DI", "GRP", "ABS", "Steel"]:
+                rates["pipe_supply"][f"{mat}_{ml_dn}"] = round(pred_rate * 0.68, 2)
+            st.success(f"Updated DN{ml_dn} pipe supply rates from ML calibration.")
+            st.rerun()
+
+        if u_col2.button("Append New Observed Rate Sample & Retrain ML"):
+            rates["ml_observations"].append({
+                "year": float(ml_yr),
+                "dn_mm": float(ml_dn),
+                "depth_m": float(ml_depth),
+                "soil_idx": float(ml_soil),
+                "region_idx": 1.1,
+                "unit_rm_m": round(pred_rate, 2),
+            })
+            st.rerun()
+
+        with st.expander("View / Edit ML Training Samples & MSIG Guideline Parameters"):
+            st.dataframe(pd.DataFrame(rates["ml_observations"]), use_container_width=True, height=140)
+            b_col1, b_col2 = st.columns(2)
+            model.config.stp_kind = b_col1.selectbox("STP Classification (MSIG Vol. 1)", ["Open_ResCom", "Open_Industrial", "Covered_Buried", "Enclosed"], index=0)
+            model.config.stp_buffer_m = b_col2.number_input("Proposed STP Buffer Distance (m)", value=float(model.config.stp_buffer_m or 35.0), min_value=0.0, step=5.0)
 
 with right_col:
-    st.markdown('<div class="panel-title">Integrated Costing & BOQ Engine</div>', unsafe_allow_html=True)
+    st.markdown('<div class="panel-title">Construction Cost & BOQ Analysis</div>', unsafe_allow_html=True)
 
-    tot_excav = tot_pipes = tot_bedding = tot_mh = tot_sps = tot_stp = 0.0
+    tot_excav = tot_pipes = tot_bedding = tot_pipe_adders = tot_mh = tot_mh_adders = tot_sps = tot_stp = 0.0
     boq_excav_vol = 0.0
     pipe_cost_map: dict[str, dict[str, float]] = {}
     boq_pipe_qty: dict[tuple[str, int, str], float] = {}
@@ -1042,23 +1400,26 @@ with right_col:
     for pid, p in model.pipes.items():
         if p.from_node not in model.nodes or p.to_node not in model.nodes:
             continue
-        ci = compute_pipe_cost(p, model.nodes[p.from_node], model.nodes[p.to_node])
+        ci = compute_pipe_cost(p, model.nodes[p.from_node], model.nodes[p.to_node], rates)
         pipe_cost_map[pid] = ci
         tot_excav += ci["excav_cost"]
         tot_pipes += ci["supply_cost"]
         tot_bedding += ci["bedding_cost"]
+        tot_pipe_adders += ci["pipe_adders_cost"]
         boq_excav_vol += ci["excav_vol_m3"]
         boq_pipe_qty[(p.material, p.dn_mm, p.mode)] = boq_pipe_qty.get((p.material, p.dn_mm, p.mode), 0.0) + p.length_m
 
     mh_count = 0
     for n in model.nodes.values():
-        nc = compute_node_cost(n)
+        nb = compute_node_cost_breakdown(n, rates)
+        nc = nb["total_cost"]
         if n.kind == "pump_station":
             tot_sps += nc
         elif n.kind == "stp":
             tot_stp += nc
         elif n.kind in ("manhole", "inspection_chamber"):
             tot_mh += nc
+            tot_mh_adders += nb["adders_cost"]
             mh_count += 1
 
     total_capex = tot_excav + tot_pipes + tot_bedding + tot_mh + tot_sps + tot_stp
@@ -1072,7 +1433,7 @@ with right_col:
     npv_50yr = cum_lcc[-1]
 
     if pipe_cost_map:
-        sel_pid = st.selectbox("Selected Pipe Section", list(pipe_cost_map.keys()), index=0)
+        sel_pid = st.selectbox("Selected Pipe Section", list(pipe_cost_map.keys()), index=0, key="cost_sec_sel")
         sel_p = model.pipes[sel_pid]
         sc = pipe_cost_map[sel_pid]
         st.markdown(
@@ -1083,6 +1444,7 @@ with right_col:
                 <div class="kpi-row"><span>Trench Excavation</span><span>RM {sc['excav_cost']:,.0f}</span></div>
                 <div class="kpi-row"><span>Pipe Supply</span><span>RM {sc['supply_cost']:,.0f}</span></div>
                 <div class="kpi-row"><span>Laying & Bedding</span><span>RM {sc['bedding_cost']:,.0f}</span></div>
+                <div class="kpi-row"><span>Pipe Adders</span><span>RM {sc['pipe_adders_cost']:,.0f}</span></div>
                 <div class="kpi-row"><span><b>Section Total</b></span><span><b>RM {sc['total_cost']:,.0f}</b></span></div>
             </div>
             """,
@@ -1092,11 +1454,11 @@ with right_col:
     st.markdown(
         f"""
         <div class="panel-card">
-            <div class="panel-title">CapEx & 50-Year Life-Cycle Cost</div>
+            <div class="panel-title">CapEx, Adders & 50-Year Life-Cycle Cost</div>
             <div class="kpi-row"><span><b>Total CapEx</b></span><span><b>RM {total_capex:,.0f}</b></span></div>
             <div class="kpi-row"><span>Earthwork & Bedding</span><span>RM {(tot_excav + tot_bedding):,.0f}</span></div>
-            <div class="kpi-row"><span>Pipes</span><span>RM {tot_pipes:,.0f}</span></div>
-            <div class="kpi-row"><span>Manholes ({mh_count})</span><span>RM {tot_mh:,.0f}</span></div>
+            <div class="kpi-row"><span>Pipes (incl. RM {tot_pipe_adders:,.0f} adders)</span><span>RM {tot_pipes:,.0f}</span></div>
+            <div class="kpi-row"><span>Manholes/ICs ({mh_count}, incl. RM {tot_mh_adders:,.0f} adders)</span><span>RM {tot_mh:,.0f}</span></div>
             <div class="kpi-row"><span>SPS / STP</span><span>RM {(tot_sps + tot_stp):,.0f}</span></div>
             <div class="kpi-row"><span><b>50-Yr NPV (@ 4.5%)</b></span><span><b>RM {npv_50yr:,.0f}</b></span></div>
         </div>
@@ -1110,14 +1472,17 @@ with right_col:
     ]
     idx = 2
     for (mat, dn, mode), qty in sorted(boq_pipe_qty.items()):
-        rate = get_pipe_supply_rate(mat, dn)
+        rate = get_pipe_supply_rate(rates, mat, dn)
         boq_rows.append({
             "Item": f"1.{idx}",
             "Description": f"DN{dn} {mat} ({'FM' if mode == 'force_main' else 'Grav'})",
             "Qty": round(qty, 1), "Unit": "m", "Total (RM)": round(qty * rate, 0),
         })
         idx += 1
-    boq_rows.append({"Item": f"1.{idx}", "Description": "Precast Manholes", "Qty": mh_count, "Unit": "nr", "Total (RM)": round(tot_mh, 0)})
+    if tot_pipe_adders > 0:
+        boq_rows.append({"Item": f"1.{idx}", "Description": "Pipe Adders (Fittings/Haunch/Shoring)", "Qty": 1, "Unit": "sum", "Total (RM)": round(tot_pipe_adders, 0)})
+        idx += 1
+    boq_rows.append({"Item": f"1.{idx}", "Description": "Manholes / ICs (incl. Adders)", "Qty": mh_count, "Unit": "nr", "Total (RM)": round(tot_mh, 0)})
     st.dataframe(pd.DataFrame(boq_rows), use_container_width=True, height=220)
 
 err_count = sum(1 for i in issues if i.severity == "ERROR")
@@ -1131,7 +1496,7 @@ hyd_badge = (
 st.markdown(
     f"""
     <div class="status-bar">
-        <span><span class="badge-ok">●</span> Drag-and-Drop Map Ready</span>
+        <span><span class="badge-ok">●</span> Interactive Sewerline & ML Studio Ready</span>
         <span>Nodes: <b>{len(model.nodes)}</b> | Pipes: <b>{len(model.pipes)}</b></span>
         <span>{hyd_badge}</span>
         <span>CapEx: <b>RM {total_capex:,.0f}</b> | 50-Yr NPV: <b>RM {npv_50yr:,.0f}</b></span>
