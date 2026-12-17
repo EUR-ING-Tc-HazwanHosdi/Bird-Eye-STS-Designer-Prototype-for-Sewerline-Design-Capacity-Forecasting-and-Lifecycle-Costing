@@ -2,19 +2,21 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+import io
 import math
 from typing import Any
 
 import pandas as pd
+from PIL import Image
 import plotly.graph_objects as go
 import streamlit as st
 
 # ===========================================================================
-# 1. MSIG VOL. 1 & VOL. 3 HYDRAULIC & VALIDATION ENGINE (EMBEDDED)
+# 1. MSIG VOL. 1 & VOL. 3 HYDRAULIC & VALIDATION ENGINE (STANDALONE)
 # ===========================================================================
 
-G = 9.81  # m/s^2
-NU_DEFAULT = 1.0e-6  # m^2/s kinematic viscosity at ~20 C
+G = 9.81
+NU_DEFAULT = 1.0e-6
 
 ROUGHNESS_TABLE: dict[str, dict[str, float]] = {
     "VC": {"ks_old_m": 0.0015, "ks_new_m": 0.0003, "manning_n": 0.013, "hw_c": 110.0},
@@ -28,26 +30,10 @@ ROUGHNESS_TABLE: dict[str, dict[str, float]] = {
     "Steel": {"ks_old_m": 0.0015, "ks_new_m": 0.00015, "manning_n": 0.013, "hw_c": 120.0},
 }
 
-TABLE_2_6_MANHOLE_DIA: dict[tuple[bool, int], int] = {
-    (False, 150): 1000,
-    (False, 225): 1200,
-    (False, 300): 1200,
-    (False, 375): 1350,
-    (False, 450): 1350,
-    (True, 150): 1200,
-    (True, 225): 1200,
-    (True, 300): 1200,
-    (True, 375): 1350,
-    (True, 450): 1350,
-    (True, 600): 1500,
-    (True, 750): 1800,
-    (True, 900): 1800,
-}
-
 
 @dataclass
 class ValidationIssue:
-    severity: str  # "ERROR" | "WARNING" | "INFO"
+    severity: str
     code: str
     element_id: str
     clause: str
@@ -60,8 +46,10 @@ class NodeData:
     kind: str = "manhole"  # "manhole" | "inspection_chamber" | "pump_station" | "stp" | "outfall"
     x_m: float = 0.0
     y_m: float = 0.0
-    gl_m: float = 10.0
-    il_out_m: float = 8.0
+    lat: float | None = None
+    lon: float | None = None
+    gl_m: float = 12.0
+    il_out_m: float = 10.2
     local_pe: float = 0.0
     premise_platform_min_gl_m: float | None = None
     in_road_reserve: bool = True
@@ -90,9 +78,12 @@ class PipeData:
 
 @dataclass
 class ProjectConfig:
-    guideline_mode: str = "MSIG_V1_ADDENDUM"  # "MSIG_V1_ADDENDUM" | "MSIG_V3_BASE"
+    guideline_mode: str = "MSIG_V1_ADDENDUM"
     stp_buffer_m: float | None = None
-    stp_kind: str = "Open_ResCom"  # "Open_ResCom" | "Open_Industrial" | "Covered_Buried" | "Enclosed"
+    stp_kind: str = "Open_ResCom"
+    map_center_lat: float = 5.2831
+    map_center_lon: float = 115.2308
+    map_layer: str = "Google Satellite + Labels"
 
 
 @dataclass
@@ -138,15 +129,13 @@ def colebrook_white_velocity(d_m: float, slope: float, ks_m: float, nu: float = 
 def manning_velocity_full(d_m: float, slope: float, n: float) -> float:
     if d_m <= 0.0 or slope <= 0.0 or n <= 0.0:
         return 0.0
-    r_full = d_m / 4.0
-    return (1.0 / n) * (r_full ** (2.0 / 3.0)) * (slope ** 0.5)
+    return (1.0 / n) * ((d_m / 4.0) ** (2.0 / 3.0)) * (slope ** 0.5)
 
 
 def hazen_williams_velocity_full(d_m: float, slope: float, c_hw: float) -> float:
     if d_m <= 0.0 or slope <= 0.0 or c_hw <= 0.0:
         return 0.0
-    r_full = d_m / 4.0
-    return 0.849 * c_hw * (r_full ** 0.63) * (slope ** 0.54)
+    return 0.849 * c_hw * ((d_m / 4.0) ** 0.63) * (slope ** 0.54)
 
 
 def _area_ratio_from_theta(theta: float) -> float:
@@ -256,59 +245,6 @@ def solve_force_main(pipe: PipeData, pe_cum: float, guideline_mode: str) -> dict
     }
 
 
-def compute_network_hydraulics(
-    model: NetworkModel,
-) -> tuple[dict[str, float], dict[str, dict[str, Any]], list[ValidationIssue]]:
-    issues: list[ValidationIssue] = []
-    indegree: dict[str, int] = {nid: 0 for nid in model.nodes}
-    adj: dict[str, list[tuple[str, PipeData]]] = defaultdict(list)
-
-    for pid, p in model.pipes.items():
-        if p.from_node not in model.nodes or p.to_node not in model.nodes:
-            issues.append(
-                ValidationIssue("ERROR", "MISSING_NODE", pid, "Network Topology",
-                                f"Pipe {pid} references a missing node.")
-            )
-            continue
-        adj[p.from_node].append((p.to_node, p))
-        indegree[p.to_node] += 1
-
-    q: deque[str] = deque([nid for nid, deg in indegree.items() if deg == 0])
-    topo_order: list[str] = []
-    while q:
-        u = q.popleft()
-        topo_order.append(u)
-        for v, _ in adj[u]:
-            indegree[v] -= 1
-            if indegree[v] == 0:
-                q.append(v)
-
-    if len(topo_order) != len(model.nodes):
-        issues.append(
-            ValidationIssue("ERROR", "GRAPH_CYCLE", "NETWORK", "Network Topology",
-                            "Cycle detected in sewer network; flow accumulation halted.")
-        )
-        return {}, {}, issues
-
-    pe_cum: dict[str, float] = {nid: model.nodes[nid].local_pe for nid in model.nodes}
-    for u in topo_order:
-        for v, _ in adj[u]:
-            pe_cum[v] += pe_cum[u]
-
-    pipe_results: dict[str, dict[str, Any]] = {}
-    for pid, p in model.pipes.items():
-        if p.from_node not in pe_cum:
-            continue
-        upstream_pe = pe_cum[p.from_node]
-        if p.mode == "force_main":
-            pipe_results[pid] = solve_force_main(p, upstream_pe, model.config.guideline_mode)
-        else:
-            pipe_results[pid] = solve_gravity_pipe(p, upstream_pe, model.config.guideline_mode)
-
-    issues.extend(validate_model(model, pipe_results))
-    return pe_cum, pipe_results, issues
-
-
 def validate_model(
     model: NetworkModel,
     pipe_results: dict[str, dict[str, Any]],
@@ -317,18 +253,18 @@ def validate_model(
 
     for nid, node in model.nodes.items():
         if node.on_unstable_ground:
-            issues.append(ValidationIssue("ERROR", "UNSTABLE_GROUND", nid, "MSIG Vol. 3 Sec. 2.1.13 / 2.2.4(t)",
+            issues.append(ValidationIssue("ERROR", "UNSTABLE_GROUND", nid, "MSIG Vol. 3 Sec. 2.1.13",
                                           f"Node {nid} is on unstable ground or slope hazard zone."))
         if not node.in_road_reserve and not node.vehicular_access_ok:
             issues.append(ValidationIssue("WARNING", "CHAMBER_ACCESS", nid, "MSIG Vol. 3 Sec. 2.1.13",
-                                          f"Node {nid} outside road reserve without confirmed >=3m / >=5t access."))
+                                          f"Node {nid} outside road reserve without confirmed access."))
         depth_m = max(node.gl_m - node.il_out_m, 0.0)
         if depth_m > 9.0:
             issues.append(ValidationIssue("ERROR", "MAX_CHAMBER_DEPTH", nid, "MSIG Vol. 3 Sec. 2.2.4(u)",
                                           f"Node {nid} depth ({depth_m:.2f} m) exceeds 9.0 m limit."))
         elif depth_m > 6.0:
             issues.append(ValidationIssue("WARNING", "DEEP_CHAMBER_APPROVAL", nid, "MSIG Vol. 3 Sec. 2.2.4(u)",
-                                          f"Node {nid} depth ({depth_m:.2f} m) > 6.0 m; Commission approval required."))
+                                          f"Node {nid} depth ({depth_m:.2f} m) > 6.0 m; approval required."))
         if node.premise_platform_min_gl_m is not None:
             freeboard = node.premise_platform_min_gl_m - node.il_out_m
             if freeboard < 1.2:
@@ -361,7 +297,7 @@ def validate_model(
                                               f"Gravity pipe {pid} has zero/adverse slope ({slope:.5f})."))
             v_clean = res.get("v_cleansing_old_m_s", 0.0)
             if v_clean < 0.8:
-                issues.append(ValidationIssue("WARNING", "LOW_CLEANSING_VELOCITY", pid, "MSIG Vol. 3 Sec. 2.1.15 / 2.1.17",
+                issues.append(ValidationIssue("WARNING", "LOW_CLEANSING_VELOCITY", pid, "MSIG Vol. 3 Sec. 2.1.15",
                                               f"Pipe {pid} cleansing velocity is {v_clean:.2f} m/s (< 0.8 m/s)."))
             v_peak = res.get("v_peak_actual_m_s", 0.0)
             if v_peak > 4.0:
@@ -370,13 +306,8 @@ def validate_model(
             if p.dn_mm < 1000 and p.length_m > 100.0 and not (u_node and u_node.modern_cleaning_eq):
                 issues.append(ValidationIssue("WARNING", "MANHOLE_SPACING_100M", pid, "MSIG Vol. 3 Sec. 2.2.4",
                                               f"Pipe {pid} length ({p.length_m:.1f} m) > 100 m max spacing."))
-            elif p.dn_mm > 1000 and p.length_m > 150.0 and not (u_node and u_node.modern_cleaning_eq):
-                issues.append(ValidationIssue("WARNING", "MANHOLE_SPACING_150M", pid, "MSIG Vol. 3 Sec. 2.2.4",
-                                              f"Pipe {pid} length ({p.length_m:.1f} m) > 150 m max spacing."))
             if u_node and d_node and p.il_up_m is not None and p.il_down_m is not None:
-                cov_up = u_node.gl_m - (p.il_up_m + d_m)
-                cov_dn = d_node.gl_m - (p.il_down_m + d_m)
-                min_cov = min(cov_up, cov_dn)
+                min_cov = min(u_node.gl_m - (p.il_up_m + d_m), d_node.gl_m - (p.il_down_m + d_m))
                 if min_cov < 1.2 and not (u_node.special_structural_cover and d_node.special_structural_cover):
                     issues.append(ValidationIssue("ERROR", "MIN_SOIL_COVER", pid, "MSIG Vol. 3 Sec. 2.1.17",
                                                   f"Pipe {pid} minimum soil cover is {min_cov:.2f} m (< 1.2 m)."))
@@ -403,41 +334,70 @@ def validate_model(
         if p.material == "RC" and p.mode == "gravity" and p.dn_mm < 600:
             issues.append(ValidationIssue("ERROR", "RC_MIN_DN600", pid, "MSIG Vol. 3 Sec. 2.1.4",
                                           f"RC gravity sewer {pid} DN {p.dn_mm} mm (< DN 600)."))
-        if p.material == "GRP" and p.mode == "gravity" and (p.dn_mm < 600 or p.has_fittings or p.aggressive_soil_or_waste):
-            issues.append(ValidationIssue("WARNING", "GRP_RESTRICTION", pid, "MSIG Vol. 3 Sec. 2.1.4 / 2.1.11",
-                                          f"GRP gravity sewer {pid} DN < 600, fittings, or aggressive ground."))
-        if p.material == "Steel" and p.mode == "force_main" and p.dn_mm < 700:
-            issues.append(ValidationIssue("WARNING", "STEEL_FM_DN700", pid, "MSIG Vol. 3 Sec. 2.1.4 / 2.1.12",
-                                          f"Steel force main {pid} < DN 700; verify approval."))
-
-    if model.config.guideline_mode == "MSIG_V3_BASE":
-        issues.append(ValidationIssue("INFO", "LEGACY_V3_MODE", "PROJECT", "MSIG Vol. 3 Addendum",
-                                      "Running legacy MSIG Vol. 3 (225 L/PE/d, PF=4.7). Switch to MSIG_V1_ADDENDUM for current 210 L/PE/d & PF=3.4."))
 
     return issues
 
 
+def compute_network_hydraulics(
+    model: NetworkModel,
+) -> tuple[dict[str, float], dict[str, dict[str, Any]], list[ValidationIssue]]:
+    issues: list[ValidationIssue] = []
+    indegree: dict[str, int] = {nid: 0 for nid in model.nodes}
+    adj: dict[str, list[tuple[str, PipeData]]] = defaultdict(list)
+
+    for pid, p in model.pipes.items():
+        if p.from_node not in model.nodes or p.to_node not in model.nodes:
+            issues.append(ValidationIssue("ERROR", "MISSING_NODE", pid, "Network Topology",
+                                          f"Pipe {pid} references a missing node."))
+            continue
+        adj[p.from_node].append((p.to_node, p))
+        indegree[p.to_node] += 1
+
+    q: deque[str] = deque([nid for nid, deg in indegree.items() if deg == 0])
+    topo_order: list[str] = []
+    while q:
+        u = q.popleft()
+        topo_order.append(u)
+        for v, _ in adj[u]:
+            indegree[v] -= 1
+            if indegree[v] == 0:
+                q.append(v)
+
+    if len(topo_order) != len(model.nodes):
+        issues.append(ValidationIssue("ERROR", "GRAPH_CYCLE", "NETWORK", "Network Topology",
+                                      "Cycle detected in sewer network; flow accumulation halted."))
+        return {}, {}, issues
+
+    pe_cum: dict[str, float] = {nid: model.nodes[nid].local_pe for nid in model.nodes}
+    for u in topo_order:
+        for v, _ in adj[u]:
+            pe_cum[v] += pe_cum[u]
+
+    pipe_results: dict[str, dict[str, Any]] = {}
+    for pid, p in model.pipes.items():
+        if p.from_node not in pe_cum:
+            continue
+        upstream_pe = pe_cum[p.from_node]
+        if p.mode == "force_main":
+            pipe_results[pid] = solve_force_main(p, upstream_pe, model.config.guideline_mode)
+        else:
+            pipe_results[pid] = solve_gravity_pipe(p, upstream_pe, model.config.guideline_mode)
+
+    issues.extend(validate_model(model, pipe_results))
+    return pe_cum, pipe_results, issues
+
+
 # ===========================================================================
-# 2. COSTING & BOQ BENCHMARKS (INDICATIVE MUNICIPAL RATES IN RM)
+# 2. COSTING & BOQ ENGINE
 # ===========================================================================
 
 PIPE_SUPPLY_RATE_PER_M: dict[tuple[str, int], float] = {
-    ("VC", 150): 110.0,
-    ("VC", 225): 165.0,
-    ("VC", 300): 240.0,
-    ("PVC-U", 150): 95.0,
-    ("PVC-U", 225): 145.0,
-    ("PVC-U", 300): 210.0,
-    ("RC", 600): 420.0,
-    ("RC", 750): 540.0,
-    ("RC", 900): 690.0,
-    ("HDPE_Solid", 150): 120.0,
-    ("HDPE_Solid", 200): 165.0,
-    ("HDPE_Solid", 250): 225.0,
-    ("HDPE_Solid", 300): 290.0,
-    ("DI", 150): 260.0,
-    ("DI", 200): 320.0,
-    ("DI", 300): 460.0,
+    ("VC", 150): 110.0, ("VC", 225): 165.0, ("VC", 300): 240.0,
+    ("PVC-U", 150): 95.0, ("PVC-U", 225): 145.0, ("PVC-U", 300): 210.0,
+    ("RC", 600): 420.0, ("RC", 750): 540.0, ("RC", 900): 690.0,
+    ("HDPE_Solid", 150): 120.0, ("HDPE_Solid", 200): 165.0,
+    ("HDPE_Solid", 250): 225.0, ("HDPE_Solid", 300): 290.0,
+    ("DI", 150): 260.0, ("DI", 200): 320.0, ("DI", 300): 460.0,
     ("GRP", 600): 510.0,
 }
 
@@ -487,41 +447,215 @@ def compute_node_cost(node: NodeData) -> float:
     return MANHOLE_BASE_RATE + (max(depth - 2.0, 0.0) * MANHOLE_DEPTH_SURCHARGE)
 
 
-def build_default_model() -> NetworkModel:
-    nodes = {
-        "MH-01": NodeData("MH-01", "manhole", x_m=60, y_m=240, gl_m=15.2, il_out_m=13.5, local_pe=350),
-        "MH-02": NodeData("MH-02", "manhole", x_m=120, y_m=205, gl_m=14.5, il_out_m=12.8, local_pe=400),
-        "MH-03": NodeData("MH-03", "manhole", x_m=190, y_m=165, gl_m=13.8, il_out_m=11.9, local_pe=450),
-        "MH-04": NodeData("MH-04", "manhole", x_m=270, y_m=120, gl_m=13.0, il_out_m=10.8, local_pe=300),
-        "MH-10": NodeData("MH-10", "manhole", x_m=120, y_m=80, gl_m=14.2, il_out_m=12.4, local_pe=500),
-        "MH-11": NodeData("MH-11", "manhole", x_m=200, y_m=95, gl_m=13.5, il_out_m=11.6, local_pe=450),
-        "MH-12": NodeData("MH-12", "manhole", x_m=340, y_m=120, gl_m=12.4, il_out_m=9.9, local_pe=250),
-        "SPS-01": NodeData("SPS-01", "pump_station", x_m=420, y_m=120, gl_m=12.0, il_out_m=8.2, local_pe=0),
-        "STP-01": NodeData("STP-01", "stp", x_m=520, y_m=195, gl_m=12.5, il_out_m=9.8, local_pe=0),
-    }
-    pipes = {
-        "P-01": PipeData("P-01", "MH-01", "MH-02", "gravity", "VC", 225, 69.5, 13.5, 12.8),
-        "P-02": PipeData("P-02", "MH-02", "MH-03", "gravity", "VC", 225, 80.6, 12.8, 11.9),
-        "P-03": PipeData("P-03", "MH-03", "MH-04", "gravity", "VC", 300, 91.8, 11.9, 10.8),
-        "P-04": PipeData("P-04", "MH-10", "MH-11", "gravity", "PVC-U", 225, 81.4, 12.4, 11.6),
-        "P-05": PipeData("P-05", "MH-11", "MH-04", "gravity", "PVC-U", 225, 74.3, 11.6, 10.9),
-        "P-06": PipeData("P-06", "MH-04", "MH-12", "gravity", "VC", 300, 70.0, 10.8, 9.9),
-        "P-07": PipeData("P-07", "MH-12", "SPS-01", "gravity", "VC", 300, 80.0, 9.9, 8.9),
-        "FM-01": PipeData("FM-01", "SPS-01", "STP-01", "force_main", "HDPE_Solid", 200, 125.0, 8.2, 9.8, k_losses=2.5, static_head_m=3.5),
-    }
+def xy_to_latlon(x_m: float, y_m: float, center_lat: float, center_lon: float) -> tuple[float, float]:
+    dlat = y_m / 111_320.0
+    dlon = x_m / (111_320.0 * math.cos(math.radians(center_lat)))
+    return center_lat + dlat, center_lon + dlon
+
+
+def latlon_to_xy(lat: float, lon: float, center_lat: float, center_lon: float) -> tuple[float, float]:
+    x_m = (lon - center_lon) * 111_320.0 * math.cos(math.radians(center_lat))
+    y_m = (lat - center_lat) * 111_320.0
+    return round(x_m, 1), round(y_m, 1)
+
+
+def build_blank_model(center_lat: float = 5.2831, center_lon: float = 115.2308) -> NetworkModel:
     return NetworkModel(
-        config=ProjectConfig(guideline_mode="MSIG_V1_ADDENDUM", stp_buffer_m=35.0, stp_kind="Open_ResCom"),
-        nodes=nodes,
-        pipes=pipes,
+        config=ProjectConfig(
+            guideline_mode="MSIG_V1_ADDENDUM",
+            stp_buffer_m=35.0,
+            stp_kind="Open_ResCom",
+            map_center_lat=center_lat,
+            map_center_lon=center_lon,
+            map_layer="Google Satellite + Labels",
+        ),
+        nodes={},
+        pipes={},
     )
 
 
 # ===========================================================================
-# 3. STREAMLIT DARK-MODE BIRD'S-EYE UI
+# 3. INTERACTIVE GOOGLE MAPS VIEW + SEWERAGE LAYOUT DRAWING OVERLAY
+# ===========================================================================
+
+def render_google_map_canvas(
+    model: NetworkModel,
+    pe_cum: dict[str, float],
+    pipe_results: dict[str, dict[str, Any]],
+    issue_map: dict[str, str],
+    overlay_pil: Image.Image | None,
+    overlay_bounds: tuple[float, float, float, float] | None,
+    overlay_opacity: float,
+) -> None:
+    c_lat = model.config.map_center_lat
+    c_lon = model.config.map_center_lon
+
+    if model.config.map_layer == "Google Roadmap":
+        tile_url = "https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"
+    elif model.config.map_layer == "Google Satellite Only":
+        tile_url = "https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}"
+    else:
+        tile_url = "https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}"
+
+    # Build JS payload for nodes & pipes
+    nodes_js = []
+    for nid, n in model.nodes.items():
+        lat, lon = (n.lat, n.lon) if (n.lat is not None and n.lon is not None) else xy_to_latlon(n.x_m, n.y_m, c_lat, c_lon)
+        st_n = issue_map.get(nid, "OK")
+        color = "#a78bfa" if n.kind == "stp" else ("#38bdf8" if n.kind == "pump_station" else (
+            "#f87171" if st_n == "ERROR" else ("#fbbf24" if st_n == "WARNING" else "#34d399")
+        ))
+        depth = max(n.gl_m - n.il_out_m, 0.0)
+        nodes_js.append({
+            "id": nid,
+            "kind": n.kind,
+            "lat": lat,
+            "lon": lon,
+            "x_m": n.x_m,
+            "y_m": n.y_m,
+            "gl": n.gl_m,
+            "il": n.il_out_m,
+            "depth": round(depth, 2),
+            "pe": pe_cum.get(nid, n.local_pe),
+            "cost": round(compute_node_cost(n), 0),
+            "color": color,
+        })
+
+    pipes_js = []
+    for pid, p in model.pipes.items():
+        if p.from_node not in model.nodes or p.to_node not in model.nodes:
+            continue
+        u, d = model.nodes[p.from_node], model.nodes[p.to_node]
+        ulat, ulon = (u.lat, u.lon) if (u.lat is not None and u.lon is not None) else xy_to_latlon(u.x_m, u.y_m, c_lat, c_lon)
+        dlat, dlon = (d.lat, d.lon) if (d.lat is not None and d.lon is not None) else xy_to_latlon(d.x_m, d.y_m, c_lat, c_lon)
+        res = pipe_results.get(pid, {})
+        ci = compute_pipe_cost(p, u, d)
+        st_p = issue_map.get(pid, "OK")
+        p_color = "#f87171" if st_p == "ERROR" else ("#fbbf24" if st_p == "WARNING" else (
+            "#38bdf8" if p.mode == "force_main" else "#34d399"
+        ))
+        v_val = res.get("v_peak_m_s", res.get("v_cleansing_old_m_s", 0.0))
+        pipes_js.append({
+            "id": pid,
+            "from": p.from_node,
+            "to": p.to_node,
+            "coords": [[ulat, ulon], [dlat, dlon]],
+            "mode": p.mode,
+            "desc": f"DN{p.dn_mm} {p.material}",
+            "len": p.length_m,
+            "vel": v_val,
+            "cost": round(ci["total_cost"], 0),
+            "color": p_color,
+        })
+
+    overlay_js = "null"
+    if overlay_pil is not None and overlay_bounds is not None:
+        buf = io.BytesIO()
+        overlay_pil.save(buf, format="PNG")
+        import base64
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        s_lat, w_lon, n_lat, e_lon = overlay_bounds
+        overlay_js = f'{{url: "data:image/png;base64,{b64}", bounds: [[{s_lat}, {w_lon}], [{n_lat}, {e_lon}]], opacity: {overlay_opacity}}}'
+
+    nodes_json = pd.Series([nodes_js]).to_json(orient="records")[1:-1]
+    pipes_json = pd.Series([pipes_js]).to_json(orient="records")[1:-1]
+
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8"/>
+      <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+      <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+      <style>
+        html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 520px; background: #0b1220; border-radius: 10px; }}
+        .coord-pill {{
+          position: absolute; bottom: 10px; left: 10px; z-index: 1000;
+          background: rgba(15, 23, 42, 0.88); color: #e2e8f0; border: 1px solid #334155;
+          padding: 5px 10px; border-radius: 6px; font-family: monospace; font-size: 12px;
+        }}
+        .node-lbl {{
+          background: rgba(15, 23, 42, 0.82); color: #f8fafc; border: 1px solid #475569;
+          border-radius: 4px; padding: 1px 5px; font-size: 11px; font-weight: 600;
+        }}
+      </style>
+    </head>
+    <body>
+      <div id="map"></div>
+      <div class="coord-pill" id="coordBox">Click map to read Lat/Lon (and local X,Y offsets)</div>
+      <script>
+        const cLat = {c_lat};
+        const cLon = {c_lon};
+        const map = L.map('map').setView([cLat, cLon], 17);
+        L.tileLayer('{tile_url}', {{ maxZoom: 21, attribution: 'Google Maps' }}).addTo(map);
+
+        const overlayCfg = {overlay_js};
+        if (overlayCfg) {{
+          L.imageOverlay(overlayCfg.url, overlayCfg.bounds, {{ opacity: overlayCfg.opacity, interactive: false }}).addTo(map);
+        }}
+
+        const pipes = {pipes_json};
+        pipes.forEach(p => {{
+          const poly = L.polyline(p.coords, {{
+            color: p.color,
+            weight: 4,
+            dashArray: p.mode === 'force_main' ? '8, 6' : null
+          }}).addTo(map);
+          poly.bindPopup(
+            `<b>${{p.id}}</b> (${{p.from}} → ${{p.to}})<br>` +
+            `${{p.desc}} | Len: ${{p.len}} m<br>` +
+            `Vel: ${{p.vel}} m/s | Cost: RM ${{p.cost.toLocaleString()}}`
+          );
+        }});
+
+        const nodes = {nodes_json};
+        const boundsPts = [];
+        nodes.forEach(n => {{
+          boundsPts.push([n.lat, n.lon]);
+          const marker = L.circleMarker([n.lat, n.lon], {{
+            radius: n.kind === 'stp' ? 10 : (n.kind === 'pump_station' ? 8 : 6),
+            fillColor: n.color,
+            color: '#0f172a',
+            weight: 2,
+            opacity: 1,
+            fillOpacity: 0.95
+          }}).addTo(map);
+          marker.bindTooltip(n.id, {{ permanent: true, direction: 'top', className: 'node-lbl', offset: [0, -6] }});
+          marker.bindPopup(
+            `<b>${{n.id}}</b> (${{n.kind}})<br>` +
+            `GL: +${{n.gl}} m | IL: +${{n.il}} m | Depth: ${{n.depth}} m<br>` +
+            `Cum PE: ${{n.pe}} | Cost: RM ${{n.cost.toLocaleString()}}`
+          );
+        }});
+
+        if (boundsPts.length > 0) {{
+          const allPts = overlayCfg ? boundsPts.concat([overlayCfg.bounds[0], overlayCfg.bounds[1]]) : boundsPts;
+          map.fitBounds(allPts, {{ padding: [30, 30] }});
+        }} else if (overlayCfg) {{
+          map.fitBounds(overlayCfg.bounds, {{ padding: [25, 25] }});
+        }}
+
+        map.on('click', function(e) {{
+          const lat = e.latlng.lat.toFixed(6);
+          const lon = e.latlng.lng.toFixed(6);
+          const dx = ((e.latlng.lng - cLon) * 111320 * Math.cos(cLat * Math.PI / 180)).toFixed(1);
+          const dy = ((e.latlng.lat - cLat) * 111320).toFixed(1);
+          document.getElementById('coordBox').innerHTML =
+            `Lat: <b>${{lat}}</b>, Lon: <b>${{lon}}</b> | Local X: <b>${{dx}}m</b>, Y: <b>${{dy}}m</b>`;
+        }});
+      </script>
+    </body>
+    </html>
+    """
+    st.components.v1.html(html, height=530)
+
+
+# ===========================================================================
+# 4. MAIN APP (STARTS BLANK WITH GOOGLE MAPS + LAYOUT DRAWING OVERLAY)
 # ===========================================================================
 
 st.set_page_config(
-    page_title="Bird's-Eye Sewerline Design & Costing Engine",
+    page_title="Sewerline Design & Costing Studio (Google Maps + Layout Overlay)",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -530,41 +664,23 @@ st.markdown(
     """
     <style>
     .stApp { background-color: #0b1220; color: #e2e8f0; }
-    .block-container { padding-top: 0.9rem; padding-bottom: 1.2rem; max-width: 100%; }
+    .block-container { padding-top: 0.85rem; padding-bottom: 1.1rem; max-width: 100%; }
     .panel-card {
-        background: #111b2e;
-        border: 1px solid #233350;
-        border-radius: 10px;
-        padding: 12px 14px;
-        margin-bottom: 10px;
+        background: #111b2e; border: 1px solid #233350; border-radius: 10px;
+        padding: 12px 14px; margin-bottom: 10px;
     }
     .panel-title {
-        font-size: 0.78rem;
-        font-weight: 700;
-        letter-spacing: 0.06em;
-        color: #7dd3fc;
-        text-transform: uppercase;
-        margin-bottom: 6px;
+        font-size: 0.78rem; font-weight: 700; letter-spacing: 0.06em;
+        color: #7dd3fc; text-transform: uppercase; margin-bottom: 6px;
     }
     .kpi-row {
-        display: flex;
-        justify-content: space-between;
-        font-size: 0.84rem;
-        padding: 2px 0;
-        border-bottom: 1px dashed #1e2d48;
+        display: flex; justify-content: space-between; font-size: 0.84rem;
+        padding: 2px 0; border-bottom: 1px dashed #1e2d48;
     }
     .status-bar {
-        background: #0f172a;
-        border: 1px solid #233350;
-        border-radius: 8px;
-        padding: 8px 14px;
-        font-size: 0.82rem;
-        display: flex;
-        flex-wrap: wrap;
-        justify-content: space-between;
-        gap: 12px;
-        margin-top: 10px;
-        color: #cbd5e1;
+        background: #0f172a; border: 1px solid #233350; border-radius: 8px;
+        padding: 8px 14px; font-size: 0.82rem; display: flex; flex-wrap: wrap;
+        justify-content: space-between; gap: 12px; margin-top: 10px; color: #cbd5e1;
     }
     .badge-ok { color: #34d399; font-weight: 600; }
     .badge-warn { color: #fbbf24; font-weight: 600; }
@@ -575,34 +691,62 @@ st.markdown(
 )
 
 if "model" not in st.session_state:
-    st.session_state.model = build_default_model()
+    # Starts completely BLANK on Google Maps so designer builds from scratch or overlays a layout drawing
+    st.session_state.model = build_blank_model(center_lat=5.2831, center_lon=115.2308)
 
 model: NetworkModel = st.session_state.model
 
-h_col1, h_col2, h_col3 = st.columns([3.2, 1.1, 0.7])
-with h_col1:
-    st.markdown("### BIRD'S-EYE MASTER PLAN & INTEGRATED LIFE-CYCLE COSTING (CAPEX / OPEX / BOQ)")
-with h_col2:
+# Top Header & Controls
+h1, h2, h3, h4 = st.columns([2.7, 1.1, 1.0, 0.7])
+with h1:
+    st.markdown("### SEWERLINE DESIGN & COSTING STUDIO — GOOGLE MAPS & LAYOUT OVERLAY")
+with h2:
+    model.config.map_layer = st.selectbox(
+        "Map Layer",
+        ["Google Satellite + Labels", "Google Satellite Only", "Google Roadmap"],
+        index=["Google Satellite + Labels", "Google Satellite Only", "Google Roadmap"].index(model.config.map_layer),
+        label_visibility="collapsed",
+    )
+with h3:
     model.config.guideline_mode = st.selectbox(
-        "Guideline Basis",
-        options=["MSIG_V1_ADDENDUM", "MSIG_V3_BASE"],
+        "MSIG Basis",
+        ["MSIG_V1_ADDENDUM", "MSIG_V3_BASE"],
         index=0 if model.config.guideline_mode == "MSIG_V1_ADDENDUM" else 1,
         label_visibility="collapsed",
     )
-with h_col3:
-    if st.button("Reset Layout", use_container_width=True):
-        st.session_state.model = build_default_model()
+with h4:
+    if st.button("Clear All", use_container_width=True):
+        st.session_state.model = build_blank_model(model.config.map_center_lat, model.config.map_center_lon)
         st.rerun()
 
-tool_mode = st.radio(
-    "Toolbar",
-    options=["Inspect / Select", "Add Manhole / Node", "Add Gravity Pipe", "Add Force Main"],
+# Action Toolbar
+action = st.radio(
+    "Design Tool",
+    [
+        "Map & Overlay View",
+        "Add Manhole / Node",
+        "Draw Gravity Pipe",
+        "Draw Force Main",
+        "Overlay Layout Drawing",
+        "Map Location",
+    ],
     horizontal=True,
     label_visibility="collapsed",
 )
 
-pe_cum, pipe_results, issues = compute_network_hydraulics(model)
+# Overlay image state
+if "overlay_bytes" not in st.session_state:
+    st.session_state.overlay_bytes = None
+if "overlay_span_m" not in st.session_state:
+    st.session_state.overlay_span_m = 250.0
+if "overlay_opacity" not in st.session_state:
+    st.session_state.overlay_opacity = 0.65
+if "overlay_offset_x" not in st.session_state:
+    st.session_state.overlay_offset_x = 0.0
+if "overlay_offset_y" not in st.session_state:
+    st.session_state.overlay_offset_y = 0.0
 
+pe_cum, pipe_results, issues = compute_network_hydraulics(model)
 issue_map: dict[str, str] = {}
 for iss in issues:
     cur = issue_map.get(iss.element_id, "OK")
@@ -614,169 +758,141 @@ for iss in issues:
 left_col, right_col = st.columns([2.15, 1.0], gap="medium")
 
 with left_col:
-    if tool_mode == "Add Manhole / Node":
-        with st.expander("Add New Node / Manhole / Chamber", expanded=True):
-            c1, c2, c3, c4, c5, c6 = st.columns(6)
-            nid = c1.text_input("Node ID", value=f"MH-{len(model.nodes)+1:02d}")
-            kind = c2.selectbox("Type", ["manhole", "inspection_chamber", "pump_station", "stp"])
-            xm = c3.number_input("X (m)", value=250.0, step=10.0)
-            ym = c4.number_input("Y (m)", value=200.0, step=10.0)
-            gl = c5.number_input("GL (m)", value=14.0, step=0.2)
-            il = c6.number_input("IL out (m)", value=12.0, step=0.2)
-            lpe = st.number_input("Local PE", value=250.0, step=50.0)
-            if st.button("Add Node to Canvas", type="primary"):
-                model.nodes[nid] = NodeData(nid, kind=kind, x_m=xm, y_m=ym, gl_m=gl, il_out_m=il, local_pe=lpe)
+    if action == "Map Location":
+        with st.expander("Set Google Maps Center Coordinates", expanded=True):
+            c1, c2, c3 = st.columns([1.2, 1.2, 1.0])
+            new_lat = c1.number_input("Center Latitude", value=float(model.config.map_center_lat), format="%.6f")
+            new_lon = c2.number_input("Center Longitude", value=float(model.config.map_center_lon), format="%.6f")
+            if c3.button("Apply Map Center", type="primary"):
+                model.config.map_center_lat = new_lat
+                model.config.map_center_lon = new_lon
                 st.rerun()
 
-    elif tool_mode in ("Add Gravity Pipe", "Add Force Main"):
-        with st.expander(tool_mode, expanded=True):
-            node_ids = list(model.nodes.keys())
-            c1, c2, c3, c4, c5 = st.columns(5)
-            pid = c1.text_input("Pipe ID", value=f"P-{len(model.pipes)+1:02d}")
-            fn = c2.selectbox("From Node", node_ids, index=0)
-            tn = c3.selectbox("To Node", node_ids, index=min(1, len(node_ids) - 1))
-            mat_opts = ["VC", "PVC-U", "RC", "GRP"] if tool_mode == "Add Gravity Pipe" else ["HDPE_Solid", "DI", "Steel"]
-            mat = c4.selectbox("Material", mat_opts)
-            dn = c5.selectbox("DN (mm)", [150, 200, 225, 250, 300, 375, 450, 600, 750, 900], index=2)
-            if st.button("Draw Pipe Segment", type="primary"):
-                u, d = model.nodes[fn], model.nodes[tn]
-                dist = round(math.hypot(d.x_m - u.x_m, d.y_m - u.y_m), 1)
-                mode = "gravity" if tool_mode == "Add Gravity Pipe" else "force_main"
-                model.pipes[pid] = PipeData(
-                    pid, fn, tn, mode=mode, material=mat, dn_mm=int(dn),
-                    length_m=max(dist, 1.0), il_up_m=u.il_out_m, il_down_m=d.il_out_m,
+    elif action == "Overlay Layout Drawing":
+        with st.expander("Upload & Align Sewerage Layout Drawing (PNG / JPG)", expanded=True):
+            up_file = st.file_uploader("Upload sewerage layout plan image", type=["png", "jpg", "jpeg"])
+            if up_file is not None:
+                st.session_state.overlay_bytes = up_file.getvalue()
+            c1, c2, c3, c4 = st.columns(4)
+            st.session_state.overlay_span_m = c1.number_input("Drawing Width (m)", value=float(st.session_state.overlay_span_m), min_value=20.0, max_value=5000.0, step=10.0)
+            st.session_state.overlay_opacity = c2.slider("Overlay Opacity", min_value=0.1, max_value=1.0, value=float(st.session_state.overlay_opacity), step=0.05)
+            st.session_state.overlay_offset_x = c3.number_input("Shift East/West (m)", value=float(st.session_state.overlay_offset_x), step=5.0)
+            st.session_state.overlay_offset_y = c4.number_input("Shift North/South (m)", value=float(st.session_state.overlay_offset_y), step=5.0)
+            if st.session_state.overlay_bytes and st.button("Remove Drawing Overlay"):
+                st.session_state.overlay_bytes = None
+                st.rerun()
+
+    elif action == "Add Manhole / Node":
+        with st.expander("Add Manhole / Chamber / SPS / STP", expanded=True):
+            c1, c2, c3, c4 = st.columns(4)
+            nid = c1.text_input("Node ID", value=f"MH-{len(model.nodes)+1:02d}")
+            kind = c2.selectbox("Node Kind", ["manhole", "inspection_chamber", "pump_station", "stp", "outfall"])
+            gl = c3.number_input("Ground Level GL (m)", value=12.0, step=0.1)
+            il = c4.number_input("Invert Out IL (m)", value=10.2, step=0.1)
+
+            c5, c6, c7, c8 = st.columns(4)
+            use_latlon = c5.checkbox("Enter Lat/Lon", value=True)
+            lpe = c6.number_input("Local PE", value=250.0, min_value=0.0, step=25.0)
+            if use_latlon:
+                n_lat = c7.number_input("Latitude", value=float(model.config.map_center_lat), format="%.6f")
+                n_lon = c8.number_input("Longitude", value=float(model.config.map_center_lon), format="%.6f")
+                xm, ym = latlon_to_xy(n_lat, n_lon, model.config.map_center_lat, model.config.map_center_lon)
+            else:
+                xm = c7.number_input("Local X (m)", value=50.0, step=5.0)
+                ym = c8.number_input("Local Y (m)", value=50.0, step=5.0)
+                n_lat, n_lon = xy_to_latlon(xm, ym, model.config.map_center_lat, model.config.map_center_lon)
+
+            if st.button("Place Node on Map", type="primary"):
+                model.nodes[nid] = NodeData(
+                    nid, kind=kind, x_m=xm, y_m=ym, lat=n_lat, lon=n_lon,
+                    gl_m=gl, il_out_m=il, local_pe=lpe,
                 )
                 st.rerun()
 
-    fig = go.Figure()
-    fig.add_shape(
-        type="rect", x0=20, y0=135, x1=230, y1=275,
-        fillcolor="rgba(52, 211, 153, 0.08)",
-        line=dict(color="rgba(52, 211, 153, 0.35)", width=1.5, dash="dot"),
-        layer="below",
-    )
-    fig.add_annotation(x=85, y=262, text="Catchment C1", showarrow=False, font=dict(color="#86efac", size=11))
-    fig.add_shape(
-        type="rect", x0=80, y0=45, x1=250, y1=125,
-        fillcolor="rgba(96, 165, 250, 0.08)",
-        line=dict(color="rgba(96, 165, 250, 0.35)", width=1.5, dash="dot"),
-        layer="below",
-    )
-    fig.add_annotation(x=125, y=57, text="Catchment C2", showarrow=False, font=dict(color="#93c5fd", size=11))
+    elif action in ("Draw Gravity Pipe", "Draw Force Main"):
+        with st.expander(f"{action}", expanded=True):
+            nids = list(model.nodes.keys())
+            if len(nids) < 2:
+                st.warning("Add at least 2 nodes on the map first so you can connect them with a pipe.")
+            else:
+                c1, c2, c3, c4, c5 = st.columns(5)
+                pid = c1.text_input("Pipe ID", value=f"P-{len(model.pipes)+1:02d}")
+                fn = c2.selectbox("Upstream / From", nids, index=0)
+                tn = c3.selectbox("Downstream / To", nids, index=min(1, len(nids) - 1))
+                mat_opts = ["VC", "PVC-U", "RC", "GRP", "HDPE_Solid"] if action == "Draw Gravity Pipe" else ["HDPE_Solid", "DI", "Steel"]
+                mat = c4.selectbox("Material", mat_opts)
+                dn = c5.selectbox("DN (mm)", [150, 200, 225, 250, 300, 375, 450, 600, 750, 900], index=2)
 
-    for pid, p in model.pipes.items():
-        if p.from_node not in model.nodes or p.to_node not in model.nodes:
-            continue
-        u, d = model.nodes[p.from_node], model.nodes[p.to_node]
-        res = pipe_results.get(pid, {})
-        ci = compute_pipe_cost(p, u, d)
-        status = issue_map.get(pid, "OK")
-        line_color = "#f87171" if status == "ERROR" else ("#fbbf24" if status == "WARNING" else ("#38bdf8" if p.mode == "force_main" else "#34d399"))
-        v_disp = res.get("v_peak_m_s", res.get("v_cleansing_old_m_s", 0.0))
+                u, d = model.nodes[fn], model.nodes[tn]
+                auto_len = round(math.hypot(d.x_m - u.x_m, d.y_m - u.y_m), 1)
+                c6, c7, c8 = st.columns(3)
+                plen = c6.number_input("Length (m)", value=float(max(auto_len, 10.0)), min_value=1.0, step=5.0)
+                il_u = c7.number_input("IL Up (m)", value=float(u.il_out_m), step=0.1)
+                il_d = c8.number_input("IL Down (m)", value=float(d.il_out_m), step=0.1)
 
-        fig.add_trace(
-            go.Scatter(
-                x=[u.x_m, d.x_m],
-                y=[u.y_m, d.y_m],
-                mode="lines",
-                line=dict(color=line_color, width=max(2.5, p.dn_mm / 90.0), dash="dash" if p.mode == "force_main" else "solid"),
-                hoverinfo="text",
-                text=(
-                    f"<b>{pid}</b> ({p.from_node} → {p.to_node})<br>"
-                    f"DN{p.dn_mm} {p.material} | {p.mode.replace('_', ' ').title()}<br>"
-                    f"Length: {p.length_m:.1f} m | Avg Depth: {ci['avg_depth_m']:.2f} m<br>"
-                    f"Velocity: {v_disp:.2f} m/s | PE: {res.get('pe_cum', 0):.0f}<br>"
-                    f"Section Cost: RM {ci['total_cost']:,.0f}<br>"
-                    f"Status: {status}"
-                ),
-                showlegend=False,
-            )
-        )
-        fig.add_annotation(
-            x=(u.x_m + d.x_m) / 2.0,
-            y=(u.y_m + d.y_m) / 2.0 + 7,
-            text=f"DN{p.dn_mm} {p.material}",
-            showarrow=False,
-            font=dict(size=9, color="#cbd5e1"),
-            bgcolor="rgba(15, 23, 42, 0.72)",
-        )
+                if st.button("Add Pipe to Map", type="primary"):
+                    mode = "gravity" if action == "Draw Gravity Pipe" else "force_main"
+                    model.pipes[pid] = PipeData(
+                        pid, fn, tn, mode=mode, material=mat, dn_mm=int(dn),
+                        length_m=plen, il_up_m=il_u, il_down_m=il_d,
+                    )
+                    st.rerun()
 
-    node_x, node_y, node_text, node_hover, node_colors, node_symbols, node_sizes = [], [], [], [], [], [], []
-    for nid, n in model.nodes.items():
-        node_x.append(n.x_m)
-        node_y.append(n.y_m)
-        node_text.append(nid)
-        depth = max(n.gl_m - n.il_out_m, 0.0)
-        node_hover.append(
-            f"<b>{nid} ({n.kind.replace('_', ' ').title()})</b><br>"
-            f"GL: +{n.gl_m:.2f} m | IL: +{n.il_out_m:.2f} m<br>"
-            f"Depth: {depth:.2f} m<br>"
-            f"Local PE: {n.local_pe:.0f} | Cum PE: {pe_cum.get(nid, 0):.0f}<br>"
-            f"Node Cost: RM {compute_node_cost(n):,.0f}"
-        )
-        if n.kind == "stp":
-            node_colors.append("#a78bfa"); node_symbols.append("hexagon"); node_sizes.append(22)
-        elif n.kind == "pump_station":
-            node_colors.append("#38bdf8"); node_symbols.append("square"); node_sizes.append(18)
-        else:
-            st_n = issue_map.get(nid, "OK")
-            node_colors.append("#f87171" if st_n == "ERROR" else ("#fbbf24" if st_n == "WARNING" else "#34d399"))
-            node_symbols.append("circle"); node_sizes.append(13)
+    # Prepare overlay image & geographic bounds if uploaded
+    overlay_pil: Image.Image | None = None
+    overlay_bounds: tuple[float, float, float, float] | None = None
+    if st.session_state.overlay_bytes is not None:
+        overlay_pil = Image.open(io.BytesIO(st.session_state.overlay_bytes)).convert("RGBA")
+        w_px, h_px = overlay_pil.size
+        aspect = h_px / max(w_px, 1)
+        span_x = float(st.session_state.overlay_span_m)
+        span_y = span_x * aspect
+        x0 = float(st.session_state.overlay_offset_x) - 0.5 * span_x
+        x1 = float(st.session_state.overlay_offset_x) + 0.5 * span_x
+        y0 = float(st.session_state.overlay_offset_y) - 0.5 * span_y
+        y1 = float(st.session_state.overlay_offset_y) + 0.5 * span_y
+        s_lat, w_lon = xy_to_latlon(x0, y0, model.config.map_center_lat, model.config.map_center_lon)
+        n_lat, e_lon = xy_to_latlon(x1, y1, model.config.map_center_lat, model.config.map_center_lon)
+        overlay_bounds = (s_lat, w_lon, n_lat, e_lon)
 
-    fig.add_trace(
-        go.Scatter(
-            x=node_x, y=node_y,
-            mode="markers+text",
-            text=node_text,
-            textposition="top center",
-            textfont=dict(size=10, color="#f8fafc"),
-            marker=dict(size=node_sizes, color=node_colors, symbol=node_symbols, line=dict(width=1.5, color="#0f172a")),
-            hoverinfo="text",
-            hovertext=node_hover,
-            showlegend=False,
-        )
+    render_google_map_canvas(
+        model=model,
+        pe_cum=pe_cum,
+        pipe_results=pipe_results,
+        issue_map=issue_map,
+        overlay_pil=overlay_pil,
+        overlay_bounds=overlay_bounds,
+        overlay_opacity=float(st.session_state.overlay_opacity),
     )
 
-    fig.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#0f172a",
-        plot_bgcolor="#0c1526",
-        height=480,
-        margin=dict(l=16, r=16, t=16, b=16),
-        xaxis=dict(title="Easting (m)", showgrid=True, gridcolor="#1b2840", zeroline=False),
-        yaxis=dict(title="Northing (m)", showgrid=True, gridcolor="#1b2840", zeroline=False, scaleanchor="x", scaleratio=1),
-    )
-    st.plotly_chart(fig, use_container_width=True)
-
-    tab_hyd, tab_val, tab_pipe, tab_node = st.tabs([
-        "Hydraulic Results",
-        "MSIG Validation Issues",
-        "Pipe Editor",
-        "Node Editor",
-    ])
+    tab_hyd, tab_val, tab_edit = st.tabs(["Hydraulic Results", "MSIG Validation", "Edit Elements"])
     with tab_hyd:
-        st.dataframe(pd.DataFrame([{"pipe_id": pid, **res} for pid, res in pipe_results.items()]), use_container_width=True, height=200)
+        if pipe_results:
+            st.dataframe(pd.DataFrame([{"pipe_id": pid, **res} for pid, res in pipe_results.items()]), use_container_width=True, height=190)
+        else:
+            st.info("No pipes placed yet. Add nodes and draw a gravity pipe or force main above.")
     with tab_val:
         if issues:
-            st.dataframe(pd.DataFrame([vars(i) for i in issues]), use_container_width=True, height=200)
+            st.dataframe(pd.DataFrame([vars(i) for i in issues]), use_container_width=True, height=190)
+        elif model.pipes or model.nodes:
+            st.success("All MSIG compliance checks passed.")
         else:
-            st.success("All MSIG Vol. 1 & Vol. 3 automated checks passed.")
-    with tab_pipe:
-        ep_id = st.selectbox("Select Pipe", list(model.pipes.keys()), key="edit_pipe_sel")
-        ep = model.pipes[ep_id]
-        dn_opts = [150, 200, 225, 250, 300, 375, 450, 600, 750, 900]
-        c1, c2, c3, c4 = st.columns(4)
-        ep.dn_mm = int(c1.selectbox("DN (mm)", dn_opts, index=dn_opts.index(ep.dn_mm) if ep.dn_mm in dn_opts else 2))
-        ep.length_m = c2.number_input("Length (m)", value=float(ep.length_m), min_value=1.0, step=5.0)
-        ep.il_up_m = c3.number_input("IL Up (m)", value=float(ep.il_up_m or 10.0), step=0.1)
-        ep.il_down_m = c4.number_input("IL Down (m)", value=float(ep.il_down_m or 9.0), step=0.1)
-    with tab_node:
-        en_id = st.selectbox("Select Node", list(model.nodes.keys()), key="edit_node_sel")
-        en = model.nodes[en_id]
-        c1, c2, c3 = st.columns(3)
-        en.gl_m = c1.number_input("Ground Level GL (m)", value=float(en.gl_m), step=0.1)
-        en.il_out_m = c2.number_input("Invert Level IL (m)", value=float(en.il_out_m), step=0.1)
-        en.local_pe = c3.number_input("Local PE", value=float(en.local_pe), min_value=0.0, step=25.0)
+            st.info("Canvas is currently blank — ready for design input.")
+    with tab_edit:
+        if model.pipes:
+            ep_id = st.selectbox("Select Pipe", list(model.pipes.keys()), key="ed_pipe")
+            ep = model.pipes[ep_id]
+            c1, c2, c3 = st.columns(3)
+            ep.length_m = c1.number_input("Length (m)", value=float(ep.length_m), min_value=1.0, step=5.0)
+            ep.il_up_m = c2.number_input("IL Up (m)", value=float(ep.il_up_m or 10.0), step=0.1)
+            ep.il_down_m = c3.number_input("IL Down (m)", value=float(ep.il_down_m or 9.0), step=0.1)
+        if model.nodes:
+            en_id = st.selectbox("Select Node", list(model.nodes.keys()), key="ed_node")
+            en = model.nodes[en_id]
+            c1, c2, c3 = st.columns(3)
+            en.gl_m = c1.number_input("GL (m)", value=float(en.gl_m), step=0.1)
+            en.il_out_m = c2.number_input("IL Out (m)", value=float(en.il_out_m), step=0.1)
+            en.local_pe = c3.number_input("Local PE", value=float(en.local_pe), min_value=0.0, step=25.0)
 
 with right_col:
     st.markdown('<div class="panel-title">Integrated Costing & BOQ Engine</div>', unsafe_allow_html=True)
@@ -809,27 +925,8 @@ with right_col:
             mh_count += 1
 
     total_capex = tot_excav + tot_pipes + tot_bedding + tot_mh + tot_sps + tot_stp
-
-    sel_pid = st.selectbox("Selected Element", list(model.pipes.keys()), index=0)
-    if sel_pid in pipe_cost_map:
-        sel_p = model.pipes[sel_pid]
-        sc = pipe_cost_map[sel_pid]
-        st.markdown(
-            f"""
-            <div class="panel-card">
-                <div class="panel-title">Selected Section: {sel_p.from_node} → {sel_p.to_node} ({sel_pid})</div>
-                <div class="kpi-row"><span>Length / Avg Depth</span><span>{sel_p.length_m:.1f} m / {sc['avg_depth_m']:.2f} m</span></div>
-                <div class="kpi-row"><span>Trench Excavation</span><span>RM {sc['excav_cost']:,.0f}</span></div>
-                <div class="kpi-row"><span>Pipe Supply (DN{sel_p.dn_mm} {sel_p.material})</span><span>RM {sc['supply_cost']:,.0f}</span></div>
-                <div class="kpi-row"><span>Laying & Bedding</span><span>RM {sc['bedding_cost']:,.0f}</span></div>
-                <div class="kpi-row"><span><b>Total Section Cost</b></span><span><b>RM {sc['total_cost']:,.0f}</b> (RM {sc['unit_rate_per_m']:,.0f}/m)</span></div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    discount_rate = 0.045
     annual_opex = round(0.025 * (tot_sps + tot_stp) + 0.008 * (tot_pipes + tot_mh), 2)
+    discount_rate = 0.045
     years = list(range(0, 51, 5))
     cum_lcc = [
         total_capex + (sum(annual_opex / ((1.0 + discount_rate) ** t) for t in range(1, yr + 1)) if yr > 0 else 0.0)
@@ -837,17 +934,34 @@ with right_col:
     ]
     npv_50yr = cum_lcc[-1]
 
+    if pipe_cost_map:
+        sel_pid = st.selectbox("Selected Pipe Section", list(pipe_cost_map.keys()), index=0)
+        sel_p = model.pipes[sel_pid]
+        sc = pipe_cost_map[sel_pid]
+        st.markdown(
+            f"""
+            <div class="panel-card">
+                <div class="panel-title">Section: {sel_p.from_node} → {sel_p.to_node} ({sel_pid})</div>
+                <div class="kpi-row"><span>Length / Avg Depth</span><span>{sel_p.length_m:.1f} m / {sc['avg_depth_m']:.2f} m</span></div>
+                <div class="kpi-row"><span>Trench Excavation</span><span>RM {sc['excav_cost']:,.0f}</span></div>
+                <div class="kpi-row"><span>Pipe Supply</span><span>RM {sc['supply_cost']:,.0f}</span></div>
+                <div class="kpi-row"><span>Laying & Bedding</span><span>RM {sc['bedding_cost']:,.0f}</span></div>
+                <div class="kpi-row"><span><b>Section Total</b></span><span><b>RM {sc['total_cost']:,.0f}</b></span></div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     st.markdown(
         f"""
         <div class="panel-card">
-            <div class="panel-title">CapEx & 50-Year Life-Cycle Cost (WLCC)</div>
-            <div class="kpi-row"><span><b>Total Project CapEx</b></span><span><b>RM {total_capex:,.0f}</b></span></div>
+            <div class="panel-title">CapEx & 50-Year Life-Cycle Cost</div>
+            <div class="kpi-row"><span><b>Total CapEx</b></span><span><b>RM {total_capex:,.0f}</b></span></div>
             <div class="kpi-row"><span>Earthwork & Bedding</span><span>RM {(tot_excav + tot_bedding):,.0f}</span></div>
-            <div class="kpi-row"><span>Pipes & Fittings</span><span>RM {tot_pipes:,.0f}</span></div>
-            <div class="kpi-row"><span>Manholes ({mh_count} units)</span><span>RM {tot_mh:,.0f}</span></div>
-            <div class="kpi-row"><span>SPS / STP Works</span><span>RM {(tot_sps + tot_stp):,.0f}</span></div>
-            <div class="kpi-row"><span>Est. Annual OpEx</span><span>RM {annual_opex:,.0f}/yr</span></div>
-            <div class="kpi-row"><span><b>50-Yr Total LCC (NPV @ 4.5%)</b></span><span><b>RM {npv_50yr:,.0f}</b></span></div>
+            <div class="kpi-row"><span>Pipes</span><span>RM {tot_pipes:,.0f}</span></div>
+            <div class="kpi-row"><span>Manholes ({mh_count})</span><span>RM {tot_mh:,.0f}</span></div>
+            <div class="kpi-row"><span>SPS / STP</span><span>RM {(tot_sps + tot_stp):,.0f}</span></div>
+            <div class="kpi-row"><span><b>50-Yr NPV (@ 4.5%)</b></span><span><b>RM {npv_50yr:,.0f}</b></span></div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -856,14 +970,14 @@ with right_col:
     c1, c2 = st.columns(2)
     with c1:
         cap_fig = go.Figure(go.Bar(
-            x=["Earthwork", "Pipes", "MH", "SPS", "STP"],
+            x=["Earth", "Pipes", "MH", "SPS", "STP"],
             y=[tot_excav + tot_bedding, tot_pipes, tot_mh, tot_sps, tot_stp],
             marker_color=["#38bdf8", "#34d399", "#a78bfa", "#fbbf24", "#f472b6"],
         ))
         cap_fig.update_layout(
-            title=dict(text="CapEx Breakdown", font=dict(size=11)),
-            template="plotly_dark", paper_bgcolor="#111b2e", plot_bgcolor="#111b2e",
-            height=170, margin=dict(l=8, r=8, t=28, b=8), yaxis=dict(showticklabels=False),
+            title=dict(text="CapEx", font=dict(size=11)), template="plotly_dark",
+            paper_bgcolor="#111b2e", plot_bgcolor="#111b2e", height=165,
+            margin=dict(l=6, r=6, t=26, b=6), yaxis=dict(showticklabels=False),
         )
         st.plotly_chart(cap_fig, use_container_width=True)
 
@@ -873,15 +987,15 @@ with right_col:
             line=dict(color="#38bdf8", width=2), marker=dict(size=4),
         ))
         lcc_fig.update_layout(
-            title=dict(text="50-Yr Cumulative NPV", font=dict(size=11)),
-            template="plotly_dark", paper_bgcolor="#111b2e", plot_bgcolor="#111b2e",
-            height=170, margin=dict(l=8, r=8, t=28, b=8), yaxis=dict(showticklabels=False),
+            title=dict(text="50-Yr NPV", font=dict(size=11)), template="plotly_dark",
+            paper_bgcolor="#111b2e", plot_bgcolor="#111b2e", height=165,
+            margin=dict(l=6, r=6, t=26, b=6), yaxis=dict(showticklabels=False),
         )
         st.plotly_chart(lcc_fig, use_container_width=True)
 
-    st.markdown('<div class="panel-title">Live BOQ & Unit Rate Monitor</div>', unsafe_allow_html=True)
+    st.markdown('<div class="panel-title">Live BOQ Monitor</div>', unsafe_allow_html=True)
     boq_rows = [
-        {"Item": "1.1", "Description": "Trench Excavation", "Qty": round(boq_excav_vol, 1), "Unit": "m³", "Rate (RM)": EXCAV_RATE_PER_M3, "Total (RM)": round(tot_excav, 0)},
+        {"Item": "1.1", "Description": "Trench Excavation", "Qty": round(boq_excav_vol, 1), "Unit": "m³", "Total (RM)": round(tot_excav, 0)},
     ]
     idx = 2
     for (mat, dn, mode), qty in sorted(boq_pipe_qty.items()):
@@ -889,32 +1003,27 @@ with right_col:
         boq_rows.append({
             "Item": f"1.{idx}",
             "Description": f"DN{dn} {mat} ({'FM' if mode == 'force_main' else 'Grav'})",
-            "Qty": round(qty, 1),
-            "Unit": "m",
-            "Rate (RM)": rate,
-            "Total (RM)": round(qty * rate, 0),
+            "Qty": round(qty, 1), "Unit": "m", "Total (RM)": round(qty * rate, 0),
         })
         idx += 1
-    boq_rows.append({"Item": f"1.{idx}", "Description": "Precast Manholes", "Qty": mh_count, "Unit": "nr", "Rate (RM)": MANHOLE_BASE_RATE, "Total (RM)": round(tot_mh, 0)})
-    st.dataframe(pd.DataFrame(boq_rows), use_container_width=True, height=195)
+    boq_rows.append({"Item": f"1.{idx}", "Description": "Precast Manholes", "Qty": mh_count, "Unit": "nr", "Total (RM)": round(tot_mh, 0)})
+    st.dataframe(pd.DataFrame(boq_rows), use_container_width=True, height=190)
 
 err_count = sum(1 for i in issues if i.severity == "ERROR")
 warn_count = sum(1 for i in issues if i.severity == "WARNING")
-if err_count > 0:
-    hyd_badge = f'<span class="badge-err">● {err_count} Error(s), {warn_count} Warning(s)</span>'
-elif warn_count > 0:
-    hyd_badge = f'<span class="badge-warn">● {warn_count} Warning(s)</span>'
-else:
-    hyd_badge = '<span class="badge-ok">● Hydraulic: 100% Compliant</span>'
+hyd_badge = (
+    f'<span class="badge-err">● {err_count} Error(s), {warn_count} Warning(s)</span>' if err_count > 0
+    else (f'<span class="badge-warn">● {warn_count} Warning(s)</span>' if warn_count > 0
+    else '<span class="badge-ok">● Hydraulic: Ready / Compliant</span>')
+)
 
 st.markdown(
     f"""
     <div class="status-bar">
-        <span><span class="badge-ok">●</span> Telemetry Live</span>
-        <span>Basis: <b>{model.config.guideline_mode}</b></span>
+        <span><span class="badge-ok">●</span> Google Maps Active</span>
+        <span>Nodes: <b>{len(model.nodes)}</b> | Pipes: <b>{len(model.pipes)}</b></span>
         <span>{hyd_badge}</span>
         <span>CapEx: <b>RM {total_capex:,.0f}</b> | 50-Yr NPV: <b>RM {npv_50yr:,.0f}</b></span>
-        <span>BOQ Status: <span class="badge-ok">Live Sync</span></span>
     </div>
     """,
     unsafe_allow_html=True,
